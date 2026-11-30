@@ -1,3 +1,4 @@
+import { DoctorWhatsappModule } from './doctor/doctor-whatsapp.module';
 import { Logger, Module, Provider } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { BotAiModule } from './ai/ai.module';
@@ -58,6 +59,7 @@ const whatsappProviderFactory: Provider = {
   imports: [
     ConfigModule,
     BotAiModule,
+    DoctorWhatsappModule,
     AssemblyAiModule,
     BookingModule,
     VoicePipelineModule,
