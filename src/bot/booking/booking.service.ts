@@ -1,3 +1,4 @@
+import { isPatientMedicationService } from '../ai/patient-medication-boundary';
 import { isDirectConsultationRequest } from '../intents/intent-fallback';
 /**
  * booking.service.ts (bot monolith port)
@@ -415,7 +416,7 @@ export class BookingService {
         orderBy: { name: 'asc' },
       }),
     ]);
-    const services = procedures.map((p) => p.name);
+    const services = procedures.map((p) => p.name).filter((name) => !isPatientMedicationService(name));
     this.procedureDurations = new Map(
       procedures.map((p) => [p.name.toLowerCase(), p.durationMinutes ?? 15]),
     );

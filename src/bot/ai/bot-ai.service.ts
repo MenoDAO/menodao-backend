@@ -1,3 +1,4 @@
+import { enforcePatientMedicationBoundary, isPatientMedicationService } from './patient-medication-boundary';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import type {
@@ -85,7 +86,7 @@ export class BotAiService {
       rawReply =
         language === 'sw' ? DR_PAPI_FALLBACK_REPLY_SW : DR_PAPI_FALLBACK_REPLY;
     }
-    const polished = polishMemberReply(rawReply);
+    const polished = enforcePatientMedicationBoundary(polishMemberReply(rawReply), language, userMessage);
     const claimsPromptWasSent = /\b(?:sent|requested|triggered|initiated)\b[^.!?\n]*\b(?:m-?pesa|stk|payment)\b[^.!?\n]*\bprompt\b/i.test(polished) ||
       /\b(?:m-?pesa|stk|payment)\b[^.!?\n]*\bprompt\b[^.!?\n]*\b(?:sent|requested|triggered|initiated)\b/i.test(polished);
     const message = claimsPromptWasSent
@@ -180,8 +181,9 @@ export class BotAiService {
 
     // Procedures are the insurance coverage source of truth; tiers are
     // membership levels that gate them via Procedure.allowedTiers.
-    const insuranceContext = procedures.length
-      ? procedures
+    const patientProcedures = procedures.filter((procedure) => !isPatientMedicationService(procedure.name));
+    const insuranceContext = patientProcedures.length
+      ? patientProcedures
           .map((p) => {
             const tiers = Array.isArray(p.allowedTiers)
               ? (p.allowedTiers as unknown[])
