@@ -330,7 +330,7 @@ export class DoctorWhatsappService {
       where: { staffId: actor.staffId },
     });
     if (!session?.activeUntil || session.activeUntil <= new Date())
-      return 'Start a verified doctor session before sending clinical notes.';
+      return session?.visitId ? 'Start a verified doctor session before sending clinical notes.' : null;
     if (!session.visitId)
       return 'Select an assigned case before sending a voice note.';
     if (session.draft) return 'Save or discard your open draft first.';

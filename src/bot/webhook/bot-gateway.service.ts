@@ -251,8 +251,10 @@ export class BotGatewayService {
             );
             return media?.buffer ?? null;
           });
-          await this.flaresendClient.sendTextMessage(whatsappId, reply, payload.instanceId);
-          return;
+          if (reply) {
+            await this.flaresendClient.sendTextMessage(whatsappId, reply, payload.instanceId);
+            return;
+          }
         }
 
         const member = await this.identity.resolveMember({

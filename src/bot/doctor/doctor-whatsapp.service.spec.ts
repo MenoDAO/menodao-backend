@@ -87,3 +87,11 @@ it('does not download or transcribe voice while the pilot flag is off', async ()
   expect(download).not.toHaveBeenCalled();
   expect(transcription.transcribeAudio).not.toHaveBeenCalled();
 });
+
+it('leaves ordinary voice messages alone outside doctor mode', async () => {
+  const { service, db } = setup();
+  db.doctorBotSession.findUnique.mockResolvedValue(null);
+  const download = jest.fn();
+  await expect(service.handleVoice(actor, download)).resolves.toBeNull();
+  expect(download).not.toHaveBeenCalled();
+});
