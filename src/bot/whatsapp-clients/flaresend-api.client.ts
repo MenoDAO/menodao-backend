@@ -517,7 +517,7 @@ export class FlaresendApiClient implements IWhatsappClient {
    * Sends a plain text message to a WhatsApp user via the FlareSend API.
    * Endpoint: POST /send-message
    */
-  async sendTextMessage(to: string, body: string): Promise<void> {
+  async sendTextMessage(to: string, body: string, expectedProviderId?: string): Promise<void> {
     const recipient = this.formatRecipient(to);
 
     if (!recipient) {
@@ -526,18 +526,22 @@ export class FlaresendApiClient implements IWhatsappClient {
     }
 
     try {
+      const credentials = expectedProviderId ? await this.instanceStore.getSendCredentials() : null;
+      if (expectedProviderId && credentials?.providerId !== expectedProviderId) {
+        throw new Error('The configured WhatsApp instance is unavailable.');
+      }
       let response: AxiosResponse<FlaresendSendResponse>;
       try {
         response = await this.postSendMessage(
           recipient,
           body,
-          await this.resolveSendToken(),
+          credentials?.apiKey ?? await this.resolveSendToken(),
         );
       } catch (error) {
         // The configured key was rejected as a bearer token. Retry once with a
         // freshly minted session JWT so a rotated/expired key cannot wedge
         // every outbound message.
-        if (axios.isAxiosError(error) && error.response?.status === 401) {
+        if (!expectedProviderId && axios.isAxiosError(error) && error.response?.status === 401) {
           this.logger.warn(
             'FlareSend rejected the instance key; retrying with a session token.',
           );
@@ -578,6 +582,7 @@ export class FlaresendApiClient implements IWhatsappClient {
         `FlareSend sent a text message to ${this.maskRecipient(recipient)}.`,
       );
     } catch (error) {
+      if (expectedProviderId) throw new Error('Doctor WhatsApp message delivery failed.');
       const details = this.describeSendFailure(error);
       this.logger.error(
         `Failed to send FlareSend WhatsApp message to ${this.maskRecipient(recipient)}: ${details}`,

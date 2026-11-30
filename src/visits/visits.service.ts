@@ -781,6 +781,12 @@ export class VisitsService {
           },
         },
         questionnaire: true,
+        appointment: { select: { clinicId: true } },
+        doctorNotes: {
+          where: { staffId },
+          orderBy: { createdAt: 'asc' },
+          select: { body: true, source: true, createdAt: true },
+        },
       },
       orderBy: { checkedInAt: 'desc' },
     });
@@ -830,6 +836,9 @@ export class VisitsService {
               clinicalNotes: visit.clinicalNotes,
             }
           : null,
+        doctorNotes: visit.staffId === staffId && staff?.clinicId && visit.appointment?.clinicId === staff.clinicId
+          ? visit.doctorNotes
+          : [],
         // Only include questionnaire for own clinic visits
         questionnaire: isOwnClinic ? visit.questionnaire : null,
       };

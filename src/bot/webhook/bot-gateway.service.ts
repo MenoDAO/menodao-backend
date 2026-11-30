@@ -1,3 +1,5 @@
+import { Optional } from '@nestjs/common';
+import { DoctorWhatsappService } from '../doctor/doctor-whatsapp.service';
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return -- provider payloads are untyped JSON */
 import { createHash } from 'crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
@@ -80,6 +82,7 @@ export class BotGatewayService {
     private readonly metaApiClient: WhatsappApiClient,
     private readonly flaresendClient: FlaresendApiClient,
     private readonly waboxappClient: WaboxappApiClient,
+    @Optional() private readonly doctorWhatsapp?: DoctorWhatsappService,
   ) {}
 
   public normalizePhoneNumber(phone: string): string {
@@ -240,6 +243,20 @@ export class BotGatewayService {
 
     try {
       if (audioMedia) {
+        const doctor = await this.doctorWhatsapp?.matchSender(whatsappId, payload.instanceId);
+        if (doctor && this.doctorWhatsapp) {
+          const reply = await this.doctorWhatsapp.handleVoice(doctor, async () => {
+            const media = await this.flaresendClient.downloadMediaDescriptor(
+              audioMedia.descriptor, data.id, audioMedia.mimeType,
+            );
+            return media?.buffer ?? null;
+          });
+          if (reply) {
+            await this.flaresendClient.sendTextMessage(whatsappId, reply, payload.instanceId);
+            return;
+          }
+        }
+
         const member = await this.identity.resolveMember({
           phoneDigitsFallback: this.isLid(whatsappId)
             ? (phoneHint ?? undefined)
@@ -520,6 +537,17 @@ export class BotGatewayService {
       await this.whatsappClient.markMessageAsRead(messageId);
     } catch {
       /* non-fatal */
+    }
+
+    const doctor = await this.doctorWhatsapp?.matchSender(senderId, instanceProviderId);
+    if (doctor && this.doctorWhatsapp) {
+      const reply = await this.doctorWhatsapp.handleText(doctor, messageText);
+      if (reply) {
+        await this.flaresendClient.sendTextMessage(senderId, reply, instanceProviderId);
+        return;
+      }
+    } else if (/^doctor pair\b/i.test(messageText.trim())) {
+      return;
     }
 
     // An admin can use the same phone as their member account. Admin mode is

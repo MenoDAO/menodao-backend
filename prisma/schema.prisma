@@ -422,6 +422,7 @@ model StaffUser {
   updatedAt    DateTime  @updatedAt
 
   visits        Visit[]
+  doctorBotSession DoctorBotSession?
   appointments  Appointment[]
   clinic        Clinic? @relation(fields: [clinicId], references: [id])
   webauthnCredentials WebAuthnCredential[]
@@ -501,6 +502,7 @@ model Visit {
   procedures    VisitProcedure[]
   claims        Claim[]
   questionnaire QuestionnaireData? // CDCQ-v1 data
+  doctorNotes   DoctorVisitNote[]
   appointment   Appointment?
 
   // Clinical data for SACCO/Insurance and data privacy compliance
@@ -1822,4 +1824,29 @@ model WhatsappPaymentNotice {
   finishedAt  DateTime?
 
   @@index([finishedAt, nextAttempt])
+}
+
+model DoctorBotSession {
+  staffId         String    @id
+  staff           StaffUser @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  pairingHash     String?
+  pairExpiresAt   DateTime?
+  activeUntil     DateTime?
+  visitId         String?
+  draft           String?   @db.Text
+  draftSource     String?
+  draftRef        String?
+  updatedAt       DateTime  @updatedAt
+}
+
+model DoctorVisitNote {
+  id        String   @id @default(uuid())
+  visitId   String
+  visit     Visit    @relation(fields: [visitId], references: [id], onDelete: Cascade)
+  staffId   String
+  source    String
+  body      String   @db.Text
+  createdAt DateTime @default(now())
+
+  @@index([visitId, createdAt])
 }
