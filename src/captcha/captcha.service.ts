@@ -8,6 +8,7 @@ interface TurnstileVerifyResponse {
   'error-codes'?: string[];
   challenge_ts?: string;
   hostname?: string;
+  action?: string;
 }
 
 @Injectable()
@@ -28,12 +29,16 @@ export class CaptchaService {
     return !!this.configService.get<string>('TURNSTILE_SECRET_KEY');
   }
 
-  async verify(token: string | undefined, remoteIp?: string): Promise<boolean> {
+  async verify(
+    token: string | undefined,
+    remoteIp?: string,
+    foundationAction?: string,
+  ): Promise<boolean> {
     if (!this.isEnabled()) {
-      return true;
+      return foundationAction === undefined;
     }
 
-    if (!token?.trim()) {
+    if (!token?.trim() || token.length > 2048) {
       return false;
     }
 
@@ -68,9 +73,17 @@ export class CaptchaService {
         );
       }
 
-      return data.success;
-    } catch (error) {
-      this.logger.error('Turnstile verification request failed', error);
+      if (foundationAction !== undefined) {
+        return (
+          data.success === true &&
+          data.action === foundationAction &&
+          (data.hostname === 'drpapifoundation.org' ||
+            data.hostname === 'www.drpapifoundation.org')
+        );
+      }
+      return data.success === true;
+    } catch {
+      this.logger.error('Turnstile verification request failed');
       return false;
     }
   }
