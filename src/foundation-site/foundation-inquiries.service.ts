@@ -1,5 +1,7 @@
 import {
   BadRequestException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
@@ -46,7 +48,15 @@ const FORMS: Record<
   'form-volunteer-intake': {
     kind: FoundationInquiryKind.VOLUNTEER,
     title: 'Clinical volunteer registration',
-    required: ['fullName', 'cadre', 'whatsapp', 'email', 'location', 'availability', 'dpa'],
+    required: [
+      'fullName',
+      'cadre',
+      'whatsapp',
+      'email',
+      'location',
+      'availability',
+      'dpa',
+    ],
     nameFields: ['fullName'],
     emailFields: ['email'],
     phoneFields: ['whatsapp'],
@@ -96,14 +106,40 @@ export class FoundationInquiriesService {
 
   async create(formId: string, raw: Record<string, unknown>) {
     const spec = FORMS[formId];
-    if (!spec) {
+    if (!Object.prototype.hasOwnProperty.call(FORMS, formId)) {
       throw new BadRequestException('Unknown form');
     }
 
+    const optional: Record<string, string[]> = {
+      'form-school-intake': ['email', 'ages'],
+      'form-facility-inquiry': ['procedures'],
+      'form-volunteer-intake': ['license', 'mentorship'],
+    };
+    const allowed = new Set([...spec.required, ...(optional[formId] ?? [])]);
+    for (const [key, value] of Object.entries(raw)) {
+      if (SKIP_KEYS.has(key)) continue;
+      const multi = key === 'ages' || key === 'procedures';
+      const entries = Array.isArray(value) ? value : [value];
+      if (
+        !allowed.has(key) ||
+        (!multi && Array.isArray(value)) ||
+        entries.length > 24 ||
+        entries.some(
+          (item) =>
+            typeof item !== 'string' ||
+            item.length > (key === 'message' ? 4000 : 255) ||
+            (key !== 'message' && /[\r\n]/.test(item)),
+        )
+      ) {
+        throw new BadRequestException('Invalid form entry');
+      }
+    }
     const fields = this.normalize(raw);
     const missing = spec.required.filter((key) => !this.hasValue(fields[key]));
     if (missing.length > 0) {
-      throw new BadRequestException(`Missing required fields: ${missing.join(', ')}`);
+      throw new BadRequestException(
+        `Missing required fields: ${missing.join(', ')}`,
+      );
     }
     if (fields.dpa !== 'on' && fields.dpa !== 'true') {
       throw new BadRequestException('DPA 2019 consent is required.');
@@ -116,24 +152,75 @@ export class FoundationInquiriesService {
       throw new BadRequestException('Missing required fields: license');
     }
 
+    // Require multiple independent signs of generated text to spare unusual names.
+    const generated = [...allowed].filter((key) => {
+      const value = this.stringify(fields[key]);
+      return (
+        /^[a-zA-Z]{15,}$/.test(value) &&
+        (value.match(/[a-z][A-Z]/g)?.length ?? 0) >= 3
+      );
+    });
+    if (generated.length >= 2) {
+      throw new BadRequestException('Please check your form entries.');
+    }
+
     const name = this.first(fields, spec.nameFields);
     const email = this.first(fields, spec.emailFields);
     const phone = this.first(fields, spec.phoneFields);
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      throw new BadRequestException('Invalid email');
+    }
+    const digits = phone?.replace(/[^0-9]/g, '') ?? '';
+    if (
+      !phone ||
+      !/^\+?[0-9 ().-]+$/.test(phone) ||
+      digits.length < 7 ||
+      digits.length > 15
+    ) {
+      throw new BadRequestException('Invalid phone');
+    }
+    if (
+      formId === 'form-school-intake' &&
+      !['on', 'true'].includes(String(fields.safeguarding))
+    ) {
+      throw new BadRequestException('Safeguarding consent is required');
+    }
     const summary = spec.summaryFields
       .map((key) => this.stringify(fields[key]))
       .filter(Boolean)
       .join(' · ');
 
-    const record = await this.prisma.foundationInquiry.create({
-      data: {
-        kind: spec.kind,
-        formId,
-        name,
-        email,
-        phone,
-        summary: summary || null,
-        payload: fields as Prisma.InputJsonValue,
-      },
+    // Serialize the count and insert across API workers. The website proxy
+    // shares outbound addresses, so do not treat its IP as a visitor identity.
+    const record = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(71402851)`;
+      const recent = await tx.foundationInquiry.findMany({
+        where: { createdAt: { gte: new Date(Date.now() - 10 * 60_000) } },
+        select: { phone: true, email: true },
+        take: 30,
+      });
+      const repeats = recent.filter(
+        (row) =>
+          row.phone?.replace(/[^0-9]/g, '').slice(-9) === digits.slice(-9) ||
+          (email && row.email?.toLowerCase() === email.toLowerCase()),
+      );
+      if (recent.length >= 30 || repeats.length >= 3) {
+        throw new HttpException(
+          'Please try again later.',
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      return tx.foundationInquiry.create({
+        data: {
+          kind: spec.kind,
+          formId,
+          name,
+          email,
+          phone,
+          summary: summary || null,
+          payload: fields as Prisma.InputJsonValue,
+        },
+      });
     });
 
     void this.notify(spec.title, record.id, fields).catch((error: unknown) => {
@@ -148,7 +235,10 @@ export class FoundationInquiriesService {
     const pageNum = Math.max(Number(page) || 1, 1);
     const limitNum = Math.min(Math.max(Number(limit) || 20, 1), 100);
     const where =
-      kind && Object.values(FoundationInquiryKind).includes(kind as FoundationInquiryKind)
+      kind &&
+      Object.values(FoundationInquiryKind).includes(
+        kind as FoundationInquiryKind,
+      )
         ? { kind: kind as FoundationInquiryKind }
         : {};
 
