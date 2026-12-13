@@ -38,10 +38,59 @@ export type FoundationClinicCard = {
 
 export type FoundationImpact = {
   registeredMembers: number;
-  contributingMembers: number;
-  approvedFacilities: number;
-  counties: number;
+  peopleReached: number;
+  peopleScreened: number;
+  treatmentsDone: number;
+  totalReferrals: number;
+  campsConducted: number;
 };
+
+export type FieldImpactTotals = {
+  peopleReached: number;
+  peopleScreened: number;
+  treatmentsDone: number;
+};
+
+function impactNumber(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : null;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? Math.max(0, Math.trunc(numeric)) : null;
+  }
+  return null;
+}
+
+/**
+ * Pure aggregation of parsed field documents. Only the three approved,
+ * status-filtered submission rows are passed in; the caller owns the query.
+ * Legacy `peopleSeen` / `patientCount` values still count as peopleReached.
+ */
+export function sumFieldImpact(
+  submissions: Array<{ extracted?: unknown } | null | undefined>,
+): FieldImpactTotals {
+  const totals: FieldImpactTotals = {
+    peopleReached: 0,
+    peopleScreened: 0,
+    treatmentsDone: 0,
+  };
+  for (const submission of submissions) {
+    const extracted = submission?.extracted;
+    if (!extracted || typeof extracted !== 'object' || Array.isArray(extracted)) {
+      continue;
+    }
+    const source = extracted as Record<string, unknown>;
+    totals.peopleReached +=
+      impactNumber(source.peopleReached) ??
+      impactNumber(source.peopleSeen) ??
+      impactNumber(source.patientCount) ??
+      0;
+    totals.peopleScreened += impactNumber(source.peopleScreened) ?? 0;
+    totals.treatmentsDone += impactNumber(source.treatmentsDone) ?? 0;
+  }
+  return totals;
+}
 
 export type FoundationHeroContent = {
   videoUrl: string | null;
@@ -106,9 +155,11 @@ type FoundationSettings = {
   clinicalClassification: string | null;
   impact: {
     registeredMembers: number | null;
-    contributingMembers: number | null;
-    approvedFacilities: number | null;
-    counties: number | null;
+    peopleReached: number | null;
+    peopleScreened: number | null;
+    treatmentsDone: number | null;
+    totalReferrals: number | null;
+    campsConducted: number | null;
   };
   clinicOverrides: Record<string, ClinicOverride>;
   hero: FoundationHeroContent;
@@ -161,9 +212,11 @@ const CONTENT_ROW_ID = 'primary';
 const MAX_MEDIA_ITEMS = 12;
 const EMPTY_IMPACT = {
   registeredMembers: null,
-  contributingMembers: null,
-  approvedFacilities: null,
-  counties: null,
+  peopleReached: null,
+  peopleScreened: null,
+  treatmentsDone: null,
+  totalReferrals: null,
+  campsConducted: null,
 };
 
 const EMPTY_COPY: FoundationCopyLocale = {
@@ -249,7 +302,7 @@ export class FoundationSiteService {
     const photo = this.getMeta(publicBase);
     const clinics = await this.buildClinicCards(publicBase, settings);
     const visible = clinics.filter((clinic) => !clinic.hidden);
-    const live = await this.liveImpact(visible.length);
+    const live = await this.liveImpact();
     const impact = this.resolveImpact(live, settings);
 
     return {
@@ -270,9 +323,7 @@ export class FoundationSiteService {
   async getAdminNetwork(publicBase: string) {
     const { settings, updatedAt } = await this.readSettingsRecord();
     const clinics = await this.buildClinicCards(publicBase, settings);
-    const liveImpact = await this.liveImpact(
-      clinics.filter((clinic) => !clinic.hidden).length,
-    );
+    const liveImpact = await this.liveImpact();
     return {
       whatsappNumber: settings.whatsappNumber,
       anchorClinicId: settings.anchorClinicId,
@@ -309,11 +360,11 @@ export class FoundationSiteService {
     if (input.impact) {
       current.impact = {
         registeredMembers: this.optionalCount(input.impact.registeredMembers),
-        contributingMembers: this.optionalCount(
-          input.impact.contributingMembers,
-        ),
-        approvedFacilities: this.optionalCount(input.impact.approvedFacilities),
-        counties: this.optionalCount(input.impact.counties),
+        peopleReached: this.optionalCount(input.impact.peopleReached),
+        peopleScreened: this.optionalCount(input.impact.peopleScreened),
+        treatmentsDone: this.optionalCount(input.impact.treatmentsDone),
+        totalReferrals: this.optionalCount(input.impact.totalReferrals),
+        campsConducted: this.optionalCount(input.impact.campsConducted),
       };
     }
     if (input.clinics) {
@@ -463,18 +514,29 @@ export class FoundationSiteService {
     };
   }
 
-  private async liveImpact(
-    visibleFacilities: number,
-  ): Promise<FoundationImpact> {
-    const [registeredMembers, contributingMembers] = await Promise.all([
-      this.prisma.member.count(),
-      this.prisma.subscription.count({ where: { isActive: true } }),
-    ]);
+  private async liveImpact(): Promise<FoundationImpact> {
+    const [registeredMembers, campsConducted, totalReferrals, submissions] =
+      await Promise.all([
+        this.prisma.member.count(),
+        this.prisma.camp.count({ where: { isActive: true } }),
+        this.prisma.member.count({
+          where: { referredBy: { not: null } },
+        }),
+        this.prisma.fieldSubmission.findMany({
+          where: { status: { in: ['PARSED', 'PROCESSED'] }, clinicalImage: false, captionRequestedAt: null },
+          select: { extracted: true },
+        }),
+      ]);
+
+    const fieldTotals = sumFieldImpact(submissions);
+
     return {
-      registeredMembers,
-      contributingMembers,
-      approvedFacilities: visibleFacilities,
-      counties: 2,
+      registeredMembers: registeredMembers ?? 0,
+      peopleReached: fieldTotals.peopleReached,
+      peopleScreened: fieldTotals.peopleScreened,
+      treatmentsDone: fieldTotals.treatmentsDone,
+      totalReferrals: totalReferrals ?? 0,
+      campsConducted: campsConducted ?? 0,
     };
   }
 
@@ -485,11 +547,11 @@ export class FoundationSiteService {
     return {
       registeredMembers:
         settings.impact.registeredMembers ?? live.registeredMembers,
-      contributingMembers:
-        settings.impact.contributingMembers ?? live.contributingMembers,
-      approvedFacilities:
-        settings.impact.approvedFacilities ?? live.approvedFacilities,
-      counties: settings.impact.counties ?? live.counties,
+      peopleReached: settings.impact.peopleReached ?? live.peopleReached,
+      peopleScreened: settings.impact.peopleScreened ?? live.peopleScreened,
+      treatmentsDone: settings.impact.treatmentsDone ?? live.treatmentsDone,
+      totalReferrals: settings.impact.totalReferrals ?? live.totalReferrals,
+      campsConducted: settings.impact.campsConducted ?? live.campsConducted,
     };
   }
 
@@ -838,9 +900,11 @@ function normalizeSettings(
     clinicalClassification: input.clinicalClassification || null,
     impact: {
       registeredMembers: input.impact?.registeredMembers ?? null,
-      contributingMembers: input.impact?.contributingMembers ?? null,
-      approvedFacilities: input.impact?.approvedFacilities ?? null,
-      counties: input.impact?.counties ?? null,
+      peopleReached: input.impact?.peopleReached ?? null,
+      peopleScreened: input.impact?.peopleScreened ?? null,
+      treatmentsDone: input.impact?.treatmentsDone ?? null,
+      totalReferrals: input.impact?.totalReferrals ?? null,
+      campsConducted: input.impact?.campsConducted ?? null,
     },
     clinicOverrides: input.clinicOverrides || {},
     hero: normalizeHero(input.hero, DEFAULT_SETTINGS.hero),

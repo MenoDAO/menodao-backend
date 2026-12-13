@@ -1,3 +1,5 @@
+import { isPatientMedicationService } from '../ai/patient-medication-boundary';
+import { isDirectConsultationRequest } from '../intents/intent-fallback';
 /**
  * booking.service.ts (bot monolith port)
  *
@@ -13,11 +15,26 @@
  *   unverified stub members; staff verify later) — the REST path in
  *   AppointmentsService keeps the strict active-subscription guard.
  */
+import {
+  hasReservationConflict,
+  lockAppointmentReservation,
+  OCCUPIED_APPOINTMENT_STATUSES,
+} from '../../appointments/appointment-reservation';
+import { randomBytes } from 'node:crypto';
+import {
+  ConsultationPaymentService,
+  CONSULTATION_REFERENCE_PREFIX,
+} from '../../appointments/consultation-payment.service';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SmsService } from '../../sms/sms.service';
-import { AppointmentActor, AppointmentStatus } from '@prisma/client';
+import { CalendarSyncService } from '../../calendar/calendar-sync.service';
+import {
+  AppointmentActor,
+  AppointmentStatus,
+  CareEventType,
+} from '@prisma/client';
 import { DateTime } from 'luxon';
 import type { ILlmProvider } from '../ai/interfaces/llm-provider.interface';
 import { LLM_PROVIDER } from '../ai/interfaces/llm-provider.interface';
@@ -35,16 +52,16 @@ import {
   anchors,
   nairobiNow,
   toScheduledAt,
-  validateSlot,
-  daySlots,
   openDayNames,
   snapToSlot,
 } from './booking-time.util';
+import type { SlotValidationResult } from './booking-time.util';
+import { parseBookingDateTime } from './swahili-datetime.util';
 import {
   BookingLang,
   t,
   ASK_SERVICE,
-  ASK_SERVICE_CHOICE,
+  ASK_DOCTOR,
   ASK_DATE_TIME,
   ASK_NAME,
   ASK_CLINIC,
@@ -57,7 +74,6 @@ import {
   SLOT_NOT_ON_BOUNDARY,
   SLOT_TAKEN,
   READ_BACK,
-  BOOKING_AWAITING_CONFIRMATION,
   BOOKING_CONFIRMED,
   EMERGENCY_GUIDANCE,
   BOOKING_CANCELLED,
@@ -70,6 +86,13 @@ import {
   IsString,
   validateSync,
 } from 'class-validator';
+
+export function bookingPaymentChoice(message: string) {
+  if (/^(?:pay consultation|lipa uchunguzi)[.!]?$/i.test(message.trim()))
+    return 'MPESA';
+  if (/^(?:pay cash|lipa taslimu)[.!]?$/i.test(message.trim())) return 'CASH';
+  return undefined;
+}
 
 type BookingAction =
   | 'PROVIDE_DETAILS'
@@ -133,22 +156,49 @@ export interface BookingResult {
   error?: string;
 }
 
+type BotDoctor = {
+  id: string;
+  name: string;
+  title?: string | null;
+  specialty?: string | null;
+  isActive?: boolean;
+  clinicId?: string | null;
+  consultationMinutes: number;
+  bufferMinutes: number;
+  availability: Array<{
+    dayOfWeek: number;
+    startTime: string;
+    endTime: string;
+    isActive: boolean;
+  }>;
+};
+
 type BotClinic = {
   id: string;
   name: string;
   services: string[];
+  doctors: BotDoctor[];
+  operatingSchedule: Array<{
+    dayOfWeek: number;
+    openTime: string | null;
+    closeTime: string | null;
+    isClosed: boolean;
+  }>;
 };
 
 @Injectable()
 export class BookingService {
   private readonly logger = new Logger(BookingService.name);
   private readonly cfg: BookingConfig;
+  private procedureDurations = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
     @Inject(LLM_PROVIDER) private readonly llmProvider: ILlmProvider,
     private readonly smsService: SmsService,
+    private readonly calendarSync: CalendarSyncService,
+    private readonly consultationPayments: ConsultationPaymentService,
   ) {
     this.cfg = this.loadConfig();
   }
@@ -195,6 +245,127 @@ export class BookingService {
     );
   }
 
+  private getServiceDurationMinutes(service?: string | null): number {
+    if (!service) return this.cfg.slotMinutes;
+    const key = service.toLowerCase();
+    const direct = this.procedureDurations.get(key);
+    if (direct) return direct;
+    for (const [name, mins] of this.procedureDurations.entries()) {
+      if (key.includes(name) || name.includes(key)) return mins;
+    }
+    return this.cfg.slotMinutes;
+  }
+
+  /** JS day (0=Sun..6=Sat) -> Luxon ISO weekday (1=Mon..7=Sun). */
+  private jsDayToIso(day: number): number {
+    return day === 0 ? 7 : day;
+  }
+
+  private getClinicDayWindows(
+    clinic: BotClinic | null | undefined,
+    isoWeekday: number,
+    doctorId?: string | null,
+  ): Array<{ open: string; close: string }> {
+    const jsDay = isoWeekday === 7 ? 0 : isoWeekday;
+    const row = clinic?.operatingSchedule?.find(
+      (entry) => entry.dayOfWeek === jsDay,
+    );
+    if (row?.isClosed || (row && (!row.openTime || !row.closeTime))) return [];
+    if (!row && jsDay === 0) return [];
+    const open = row?.openTime ?? this.cfg.openTime;
+    const close = row?.closeTime ?? this.cfg.closeTime;
+    if (!doctorId) return [{ open, close }];
+    const doctor = clinic?.doctors?.find(
+      (candidate) => candidate.id === doctorId,
+    );
+    if (!doctor) return [];
+    if (!doctor.availability.length) return [{ open, close }];
+    return doctor.availability
+      .filter((entry) => entry.isActive && entry.dayOfWeek === jsDay)
+      .map((entry) => ({
+        open: entry.startTime > open ? entry.startTime : open,
+        close: entry.endTime < close ? entry.endTime : close,
+      }))
+      .filter((window) => window.open < window.close);
+  }
+
+  private isClinicOpenOnDay(
+    clinic: BotClinic | null | undefined,
+    isoWeekday: number,
+    doctorId?: string | null,
+  ): boolean {
+    return this.getClinicDayWindows(clinic, isoWeekday, doctorId).length > 0;
+  }
+
+  private validateSlotForClinic(
+    dateIso: string,
+    timeHHmm: string,
+    now: DateTime,
+    clinic: BotClinic | null | undefined,
+    doctorId?: string | null,
+  ): SlotValidationResult {
+    const [hour, minute] = timeHHmm.split(':').map(Number);
+    const candidate = DateTime.fromISO(dateIso, {
+      zone: this.cfg.timezone,
+    }).set({
+      hour,
+      minute,
+      second: 0,
+      millisecond: 0,
+    });
+    if (candidate <= now) return 'PAST';
+
+    const weekday = candidate.weekday;
+    const windows = this.getClinicDayWindows(clinic, weekday, doctorId);
+    if (windows.length === 0) return 'CLOSED_DAY';
+
+    const slotEndMinutes = hour * 60 + minute + this.cfg.slotMinutes;
+    const startMinutes = hour * 60 + minute;
+    const fitsWindow = windows.some((w) => {
+      const [openH, openM] = w.open.split(':').map(Number);
+      const [closeH, closeM] = w.close.split(':').map(Number);
+      const openMinutes = openH * 60 + openM;
+      const closeMinutes = closeH * 60 + closeM;
+      return startMinutes >= openMinutes && slotEndMinutes <= closeMinutes;
+    });
+    if (!fitsWindow) return 'OUTSIDE_HOURS';
+
+    // Boundary check: align to earliest opening window
+    const [refH, refM] = windows[0].open.split(':').map(Number);
+    const refOpen = refH * 60 + refM;
+    const minutesSinceOpen = startMinutes - refOpen;
+    if (minutesSinceOpen % this.cfg.slotMinutes !== 0) {
+      return 'NOT_ON_SLOT_BOUNDARY';
+    }
+    return 'OK';
+  }
+
+  private getClinicDaySlots(
+    clinic: BotClinic | null | undefined,
+    isoWeekday: number,
+    doctorId?: string | null,
+  ): string[] {
+    const windows = this.getClinicDayWindows(clinic, isoWeekday, doctorId);
+    const out: string[] = [];
+    for (const w of windows) {
+      const [openH, openM] = w.open.split(':').map(Number);
+      const [closeH, closeM] = w.close.split(':').map(Number);
+      const openMinutes = openH * 60 + openM;
+      const closeMinutes = closeH * 60 + closeM;
+      for (
+        let m = openMinutes;
+        m + this.cfg.slotMinutes <= closeMinutes;
+        m += this.cfg.slotMinutes
+      ) {
+        const hh = String(Math.floor(m / 60)).padStart(2, '0');
+        const mm = String(m % 60).padStart(2, '0');
+        const slot = `${hh}:${mm}`;
+        if (!out.includes(slot)) out.push(slot);
+      }
+    }
+    return out;
+  }
+
   private async loadClinics(): Promise<BotClinic[]> {
     const [clinics, procedures] = await Promise.all([
       this.prisma.clinic.findMany({
@@ -206,17 +377,65 @@ export class BookingService {
           subCounty: true,
           operatingHours: true,
           whatsappNumber: true,
+          doctors: {
+            where: { isActive: true },
+            select: {
+              id: true,
+              name: true,
+              title: true,
+              specialty: true,
+              isActive: true,
+              consultationMinutes: true,
+              bufferMinutes: true,
+              availability: {
+                where: { isActive: true },
+                select: {
+                  dayOfWeek: true,
+                  startTime: true,
+                  endTime: true,
+                  isActive: true,
+                },
+              },
+            },
+            orderBy: { name: 'asc' },
+          },
+          operatingSchedule: {
+            select: {
+              dayOfWeek: true,
+              openTime: true,
+              closeTime: true,
+              isClosed: true,
+            },
+          },
         },
         orderBy: { name: 'asc' },
       }),
       this.prisma.procedure.findMany({
         where: { isActive: true },
-        select: { name: true },
+        select: { name: true, durationMinutes: true },
         orderBy: { name: 'asc' },
       }),
     ]);
-    const services = procedures.map((p) => p.name);
-    return clinics.map((c) => ({ id: c.id, name: c.name, services }));
+    const services = procedures.map((p) => p.name).filter((name) => !isPatientMedicationService(name));
+    this.procedureDurations = new Map(
+      procedures.map((p) => [p.name.toLowerCase(), p.durationMinutes ?? 15]),
+    );
+    return clinics.map((c) => ({
+      id: c.id,
+      name: c.name,
+      services,
+      doctors: c.doctors.map((d) => ({
+        id: d.id,
+        name: d.name,
+        title: d.title,
+        specialty: d.specialty,
+        isActive: d.isActive,
+        consultationMinutes: d.consultationMinutes ?? 15,
+        bufferMinutes: d.bufferMinutes ?? 5,
+        availability: d.availability,
+      })),
+      operatingSchedule: c.operatingSchedule,
+    }));
   }
 
   async handleDraftTurn(
@@ -226,21 +445,59 @@ export class BookingService {
     preferredLanguage?: 'en' | 'sw',
     memberName?: string | null,
   ): Promise<{ reply: string; triageFlag: boolean }> {
-    const draft = await this.prisma.botBookingDraft.upsert({
-      where: { memberId: userId },
-      update: {},
-      create: { memberId: userId, language: preferredLanguage ?? 'en' },
+    const draft = await this.prisma.$transaction(async (tx) => {
+      const bookingDraft = await tx.botBookingDraft.upsert({
+        where: { memberId: userId },
+        update: {},
+        create: {
+          memberId: userId,
+          language: preferredLanguage ?? 'en',
+          clientName: memberName?.trim() || undefined,
+        },
+      });
+      await tx.careEvent.upsert({
+        where: { id: bookingDraft.id },
+        update: {},
+        create: {
+          id: bookingDraft.id,
+          type: CareEventType.APPOINTMENT_REQUESTED,
+          memberId: userId,
+          source: 'bot-booking-draft',
+          occurredAt: new Date(),
+        },
+      });
+      return bookingDraft;
     });
     const lang = (draft.language ?? preferredLanguage ?? 'en') as BookingLang;
+    const paymentChoice = bookingPaymentChoice(userMessage);
+    if (
+      paymentChoice &&
+      draft.status === 'AWAITING_CONFIRMATION' &&
+      draft.clinicId &&
+      draft.date &&
+      draft.time
+    ) {
+      return this.finalizeBooking(
+        draft,
+        senderPhone,
+        lang,
+        await this.loadClinics(),
+        paymentChoice,
+      );
+    }
 
     if (
       draft.status === 'AWAITING_CONFIRMATION' &&
-      /\b(?:is|are|was|were|has|have|did)\b.{0,50}\b(?:appointment|booking|slot)\b.{0,40}\b(?:confirm(?:ed)?|booked|saved)\b|\\b(?:confirm(?:ed)?|booked|saved)\\b.{0,40}\\b(?:appointment|booking|slot)\\b/i.test(
+      /\b(?:is|are|was|were|has|have|did)\b.{0,50}\b(?:appointment|booking|slot)\b.{0,40}\b(?:confirm(?:ed)?|booked|saved)\b|\b(?:confirm(?:ed)?|booked|saved)\b.{0,40}\b(?:appointment|booking|slot)\b/i.test(
         userMessage,
       )
     ) {
       return {
-        reply: t(BOOKING_AWAITING_CONFIRMATION, lang),
+        reply:
+          (lang === 'sw'
+            ? 'Miadi bado haijathibitishwa. '
+            : 'Your appointment is still unconfirmed. ') +
+          (await this.membershipBookingNote(userId, lang)).trim(),
         triageFlag: false,
       };
     }
@@ -261,7 +518,7 @@ export class BookingService {
               `- ID: ${c.id} | Name: ${c.name} | Services: ${c.services.join(', ')}`,
           )
           .join('\n')
-      : 'No specific clinics configured — use "Dr. Papi Dental Clinic" as default.';
+      : 'No specific clinics configured. Use "Dr. Papi Dental Clinic" as default.';
 
     const history = recentLogs
       .reverse()
@@ -295,8 +552,15 @@ export class BookingService {
       }),
     ].join('');
 
-    let extraction: BookingExtractionResult | null = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const startingConsultation =
+      !draft.service && isDirectConsultationRequest(userMessage);
+    let extraction: BookingExtractionResult | null = startingConsultation
+      ? Object.assign(new BookingExtractionResult(), {
+          action: 'PROVIDE_DETAILS',
+          confidence: 1,
+        })
+      : null;
+    for (let attempt = 0; !extraction && attempt < 2; attempt++) {
       try {
         const raw = await this.llmProvider.generateCompletion({
           systemPrompt,
@@ -343,7 +607,13 @@ export class BookingService {
       extraction.action === 'CANCEL_BOOKING' ||
       (extraction.action === 'DECLINE' && draft.status === 'COLLECTING')
     ) {
-      await this.prisma.botBookingDraft.delete({ where: { memberId: userId } });
+      await this.prisma.$transaction([
+        this.prisma.botBookingDraft.delete({ where: { id: draft.id } }),
+        this.prisma.careEvent.updateMany({
+          where: { id: draft.id, source: 'bot-booking-draft' },
+          data: { metadata: { cancelled: true } },
+        }),
+      ]);
       return { reply: t(BOOKING_CANCELLED, lang), triageFlag: false };
     }
 
@@ -354,6 +624,7 @@ export class BookingService {
     const updates: Partial<{
       service: string;
       clinicId: string | null;
+      doctorId: string | null;
       date: string;
       time: string;
       clientName: string;
@@ -395,6 +666,27 @@ export class BookingService {
       resolvedClinic = clinics.find((c) => c.id === draft.clinicId) ?? null;
     }
 
+    // Doctor selection: when the clinic has several doctors, accept the reply
+    // to ASK_DOCTOR as either its 1-based number or a doctor-name match.
+    // Single-doctor clinics are auto-assigned; otherwise the missing-fields
+    // flow asks the member which doctor they prefer.
+    if (
+      resolvedClinic &&
+      resolvedClinic.doctors.length > 0 &&
+      !draft.doctorId &&
+      !updates.doctorId
+    ) {
+      const selected = this.parseDoctorSelection(
+        userMessage,
+        resolvedClinic.doctors,
+      );
+      if (selected) {
+        updates.doctorId = selected.id;
+      } else if (resolvedClinic.doctors.length === 1) {
+        updates.doctorId = resolvedClinic.doctors[0].id;
+      }
+    }
+
     if (extraction.service) {
       const effectiveClinic =
         resolvedClinic ??
@@ -410,15 +702,11 @@ export class BookingService {
         if (match) {
           updates.service = match;
         } else {
-          const serviceList = effectiveClinic.services
-            .map((s, i) => `${i + 1}. ${s}`)
-            .join('\n');
           await this.saveDraft(userId, updates);
           return {
             reply: t(SERVICE_NOT_OFFERED, effectiveLang, {
               service: extraction.service,
               clinic: effectiveClinic.name,
-              serviceList,
             }),
             triageFlag: false,
           };
@@ -428,13 +716,46 @@ export class BookingService {
       }
     }
 
-    if (extraction.preferredDate) {
-      updates.date = extraction.preferredDate;
+    if (
+      !updates.service &&
+      !draft.service &&
+      (resolvedClinic || startingConsultation)
+    ) {
+      const consultation = resolvedClinic?.services.find((service) =>
+        /\bconsultation\b/i.test(service),
+      );
+      if (consultation) updates.service = consultation;
+      else if (startingConsultation) updates.service = 'General consultation';
+    }
+
+    const parsedDateTime = parseBookingDateTime(
+      userMessage,
+      nairobiNow(this.cfg),
+      this.cfg.timezone,
+    );
+
+    const extractionDateIsValid =
+      !!extraction.preferredDate &&
+      /^\d{4}-\d{2}-\d{2}$/.test(extraction.preferredDate);
+    const extractionTimeIsValid =
+      !!extraction.preferredTime &&
+      /^\d{2}:\d{2}$/.test(extraction.preferredTime);
+
+    if (extractionDateIsValid) {
+      updates.date = extraction.preferredDate!;
       if (extraction.rawDateMentioned)
         updates.rawDateMentioned = extraction.rawDateMentioned;
+    } else if (parsedDateTime.dateIso) {
+      updates.date = parsedDateTime.dateIso;
+      updates.rawDateMentioned = parsedDateTime.rawDate ?? userMessage;
     }
-    if (extraction.preferredTime) {
-      updates.time = extraction.preferredTime;
+
+    if (extractionTimeIsValid) {
+      updates.time = extraction.preferredTime!;
+      if (draft.status === 'AWAITING_CONFIRMATION')
+        updates.status = 'COLLECTING';
+    } else if (parsedDateTime.timeHHmm) {
+      updates.time = parsedDateTime.timeHHmm;
       if (draft.status === 'AWAITING_CONFIRMATION')
         updates.status = 'COLLECTING';
     }
@@ -447,7 +768,17 @@ export class BookingService {
 
     if (mergedDate && mergedTime) {
       const now = nairobiNow(this.cfg);
-      const validation = validateSlot(mergedDate, mergedTime, now, this.cfg);
+      const clinicForValidation =
+        resolvedClinic ??
+        clinics.find((c) => c.id === (updates.clinicId ?? draft.clinicId)) ??
+        null;
+      const validation = this.validateSlotForClinic(
+        mergedDate,
+        mergedTime,
+        now,
+        clinicForValidation,
+        updates.doctorId ?? draft.doctorId ?? null,
+      );
       if (validation !== 'OK') {
         await this.saveDraft(userId, updates);
         const reply = this.buildSlotError(
@@ -462,8 +793,8 @@ export class BookingService {
 
     if (extraction.clientName) {
       updates.clientName = extraction.clientName;
-      await this.prisma.member.update({
-        where: { id: userId },
+      await this.prisma.member.updateMany({
+        where: { id: userId, fullName: null },
         data: { fullName: extraction.clientName },
       });
     }
@@ -488,7 +819,25 @@ export class BookingService {
       );
     }
 
-    const missing = this.collectMissingFields(updatedDraft);
+    const meaningfulUpdate =
+      !!updates.service ||
+      !!updates.clinicId ||
+      !!updates.doctorId ||
+      !!updates.date ||
+      !!updates.time ||
+      !!updates.clientName ||
+      updates.status === 'COLLECTING';
+    if (this.isAvailabilityQuestion(userMessage) && !meaningfulUpdate) {
+      return {
+        reply: await this.describeAvailability(userMessage, effectiveLang, {
+          doctorId: updatedDraft.doctorId,
+          service: updatedDraft.service,
+        }),
+        triageFlag: false,
+      };
+    }
+
+    const missing = this.collectMissingFields(updatedDraft, clinics);
     if (missing.length > 0) {
       if (missing.includes('clinic') && clinics.length === 0) {
         return {
@@ -503,7 +852,13 @@ export class BookingService {
         updatedDraft,
         clinics,
       );
-      return { reply, triageFlag: false };
+      const introduction =
+        startingConsultation && field !== 'service'
+          ? effectiveLang === 'sw'
+            ? 'Ndiyo, naweza kukusaidia kupanga uchunguzi na daktari wa meno. '
+            : 'Of course. I can help arrange a consultation with a dentist. '
+          : '';
+      return { reply: introduction + reply, triageFlag: false };
     }
 
     await this.prisma.botBookingDraft.update({
@@ -514,22 +869,65 @@ export class BookingService {
     const resolvedClinicName =
       clinics.find((c) => c.id === updatedDraft.clinicId)?.name ??
       'Dr. Papi Dental Clinic';
+    const membershipNote = await this.membershipBookingNote(
+      userId,
+      effectiveLang,
+    );
     return {
       reply: t(READ_BACK, effectiveLang, {
-        service: updatedDraft.service!,
+        service: updatedDraft.service ?? '',
         date: this.formatDate(updatedDraft.date!, effectiveLang),
         time: this.format24hTime(updatedDraft.time!),
         clinic: resolvedClinicName,
         name: updatedDraft.clientName ?? memberName ?? 'there',
+        membershipNote,
+        doctor:
+          updatedDraft.doctorId &&
+          clinics
+            .find((c) => c.id === updatedDraft.clinicId)
+            ?.doctors.some((d) => d.id === updatedDraft.doctorId)
+            ? clinics
+                .find((c) => c.id === updatedDraft.clinicId)!
+                .doctors.find((d) => d.id === updatedDraft.doctorId)!.name
+            : '',
       }),
       triageFlag: false,
     };
   }
 
+  private async membershipBookingNote(memberId: string, language: BookingLang) {
+    const { covered, cashAllowed } =
+      await this.consultationPayments.options(memberId);
+    if (covered)
+      return language === 'sw'
+        ? 'Uanachama wako unagharamia uchunguzi. Jibu *Ndiyo* kuthibitisha au niambie cha kubadilisha.'
+        : 'Your active membership covers the consultation. Reply *Yes* to confirm or tell me what to change.';
+    if (language === 'sw') {
+      return (
+        'Uchunguzi unagharimu KES 500. Jibu *Lipa uchunguzi* kulipa kwa M-Pesa.\n\n' +
+        'Au andika *pay Bronze monthly* kujiunga kwa KES 350 kila mwezi. Uanachama hai unajumuisha uchunguzi bila kikomo. Matibabu na huduma maalum zinaweza kutozwa kando. Baada ya kujiunga, rudi hapa ujibu *Ndiyo* kuthibitisha miadi.' +
+        (cashAllowed
+          ? '\n\nUnaweza pia kujibu *Lipa taslimu* na kulipa kliniki.'
+          : '') +
+        '\n\n'
+      );
+    }
+    return (
+      'Consultation is KES 500. Reply *Pay consultation* to request M-Pesa.\n\n' +
+      'Or type *pay Bronze monthly* to join for KES 350 per month. Active membership includes unlimited consultations. Procedures and specialist services may cost extra. After joining, return here and reply *Yes* to confirm your appointment.' +
+      (cashAllowed
+        ? '\n\nYou can also reply *Pay cash* and pay at the clinic.'
+        : '') +
+      '\n\n'
+    );
+  }
+
   private async finalizeBooking(
     draft: {
+      id: string;
       memberId: string;
       clinicId: string | null;
+      doctorId: string | null;
       service: string | null;
       date: string | null;
       time: string | null;
@@ -539,77 +937,172 @@ export class BookingService {
     senderPhone: string,
     lang: BookingLang,
     clinics: BotClinic[],
+    paymentChoice?: 'MPESA' | 'CASH',
   ): Promise<{ reply: string; triageFlag: boolean }> {
     const scheduledAt = toScheduledAt(draft.date!, draft.time!, this.cfg);
     const clinic = clinics.find((c) => c.id === draft.clinicId) ?? null;
+    const doctorId = draft.doctorId;
+    const durationMinutes = this.getServiceDurationMinutes(draft.service);
 
     try {
+      if (
+        draft.clinicId &&
+        (await this.calendarSync.hasBookingConflict(
+          draft.clinicId,
+          doctorId,
+          scheduledAt,
+          durationMinutes,
+        ))
+      )
+        throw new Error('SLOT_CONFLICT');
       const appointment = await this.prisma.$transaction(async (tx) => {
         // clinicId is mandatory on Appointment; the draft state machine
         // requires it before confirmation, so this is a defensive guard.
         if (!draft.clinicId) throw new Error('MISSING_CLINIC');
+        const validation = this.validateSlotForClinic(
+          draft.date!,
+          draft.time!,
+          nairobiNow(this.cfg),
+          clinic,
+          doctorId,
+        );
+        if (validation !== 'OK') throw new Error('SLOT_CONFLICT');
+        await lockAppointmentReservation(tx, draft.memberId, draft.clinicId);
+        const currentDraft = await tx.botBookingDraft.findUnique({
+          where: { id: draft.id },
+        });
+        if (
+          !currentDraft ||
+          currentDraft.status !== 'AWAITING_CONFIRMATION' ||
+          currentDraft.date !== draft.date ||
+          currentDraft.time !== draft.time ||
+          currentDraft.clinicId !== draft.clinicId ||
+          currentDraft.doctorId !== draft.doctorId ||
+          currentDraft.service !== draft.service
+        )
+          throw new Error('DRAFT_CHANGED');
+        const { covered, cashAllowed } =
+          await this.consultationPayments.options(draft.memberId, tx);
+        if (
+          !covered &&
+          (!paymentChoice || (paymentChoice === 'CASH' && !cashAllowed))
+        )
+          throw new Error('CHOOSE_PAYMENT');
+        const needsStk = !covered && paymentChoice === 'MPESA';
+        const existing = await tx.appointment.findFirst({
+          where: {
+            memberId: draft.memberId,
+            status: { in: OCCUPIED_APPOINTMENT_STATUSES },
+            scheduledAt: { gt: new Date() },
+          },
+          select: { id: true, status: true },
+        });
+        if (existing)
+          throw new Error(
+            existing.status === AppointmentStatus.AWAITING_PAYMENT
+              ? 'PAYMENT_PENDING'
+              : 'ALREADY_BOOKED',
+          );
 
-        // Match AppointmentsService capacity semantics: count overlapping
-        // appointments against the clinic's active chairs, not "any booking
-        // blocks the slot" (clinics can run several chairs in parallel).
-        const clinicRow = await tx.clinic.findUnique({
-          where: { id: draft.clinicId },
+        const clinicRow = await tx.clinic.findFirst({
+          where: { id: draft.clinicId, status: 'APPROVED' },
           select: { activeDentalChairs: true },
         });
         if (!clinicRow) throw new Error('MISSING_CLINIC');
-        const chairs = Math.max(clinicRow.activeDentalChairs || 1, 1);
-        const windowStart = new Date(
-          scheduledAt.getTime() - this.cfg.slotMinutes * 60_000,
-        );
-        const windowEnd = new Date(
-          scheduledAt.getTime() + this.cfg.slotMinutes * 60_000,
-        );
-        const nearby = await tx.appointment.findMany({
-          where: {
+        if (
+          await hasReservationConflict(tx, {
             clinicId: draft.clinicId,
-            scheduledAt: { gte: windowStart, lt: windowEnd },
-            status: {
-              in: [AppointmentStatus.BOOKED, AppointmentStatus.RESCHEDULED],
-            },
-          },
-          select: { scheduledAt: true, durationMinutes: true },
-        });
-        const taken = nearby.filter((row) =>
-          this.overlaps(
+            doctorId,
             scheduledAt,
-            this.cfg.slotMinutes,
-            row.scheduledAt,
-            row.durationMinutes,
-          ),
-        ).length;
-        if (taken >= chairs) throw new Error('SLOT_CONFLICT');
+            durationMinutes,
+            chairs: clinicRow.activeDentalChairs || 1,
+          })
+        )
+          throw new Error('SLOT_CONFLICT');
 
         const appt = await tx.appointment.create({
           data: {
             memberId: draft.memberId,
             clinicId: draft.clinicId,
+            doctorId: doctorId ?? undefined,
             scheduledAt,
+            durationMinutes,
             intakeReason: draft.service ?? 'General consultation',
             hasConsent: true,
+            status: needsStk
+              ? AppointmentStatus.AWAITING_PAYMENT
+              : AppointmentStatus.BOOKED,
+            consultationMethod: covered ? 'MEMBERSHIP' : paymentChoice,
+            consultationReference: needsStk
+              ? CONSULTATION_REFERENCE_PREFIX + randomBytes(12).toString('hex')
+              : undefined,
             memberNotes: draft.rawDateMentioned
               ? `Bot booking (phone ${senderPhone}) | Raw date: "${draft.rawDateMentioned}"`
               : `Bot booking (phone ${senderPhone})`,
-            events: {
-              create: {
-                type: 'BOOKED',
-                actor: AppointmentActor.SYSTEM,
-                actorId: draft.memberId,
-                toScheduledAt: scheduledAt,
-              },
-            },
+            events: needsStk
+              ? undefined
+              : {
+                  create: {
+                    type: 'BOOKED',
+                    actor: AppointmentActor.SYSTEM,
+                    actorId: draft.memberId,
+                    toScheduledAt: scheduledAt,
+                  },
+                },
           },
         });
-        await tx.botBookingDraft.delete({
-          where: { memberId: draft.memberId },
+        await tx.botBookingDraft.delete({ where: { id: draft.id } });
+        await tx.careEvent.updateMany({
+          where: { id: draft.id, source: 'bot-booking-draft' },
+          data: { metadata: { appointmentId: appt.id } },
         });
 
         return appt;
       });
+
+      if (appointment.consultationReference) {
+        const dispatch = await this.consultationPayments.sendPrompt(
+          appointment.id,
+          appointment.consultationReference,
+          senderPhone,
+        );
+        if (dispatch === 'rejected') {
+          return {
+            reply:
+              lang === 'sw'
+                ? 'Ombi la M-Pesa halikutumwa. Unaweza kujaribu kupanga miadi tena.'
+                : 'The M-Pesa prompt could not be sent. You can try booking again.',
+            triageFlag: false,
+          };
+        }
+        const reply =
+          dispatch === 'sent'
+            ? lang === 'sw'
+              ? 'Ombi la M-Pesa la KES 500 limetumwa. Tumeshikilia muda wako kwa dakika 10. Miadi itathibitishwa baada ya malipo kupokelewa.'
+              : 'I’ve sent the KES 500 M-Pesa prompt to this number. I’ll hold the slot for 10 minutes and confirm the appointment once payment arrives.'
+            : lang === 'sw'
+              ? 'Sijaweza kuthibitisha kama ombi la M-Pesa limetumwa. Tafadhali wasiliana na kliniki kabla ya kujaribu tena.'
+              : 'I couldn’t confirm the M-Pesa prompt was sent. Please contact the clinic before trying another payment.';
+        return { reply, triageFlag: false };
+      }
+
+      // Best-effort push to the doctor's/clinic's connected external calendar.
+      try {
+        await this.calendarSync.createAppointmentEvent({
+          id: appointment.id,
+          scheduledAt,
+          durationMinutes,
+          doctorId,
+          clinicId: draft.clinicId!,
+          externalCalendarProvider: appointment.externalCalendarProvider,
+        });
+      } catch (error) {
+        this.logger.warn(
+          `External calendar push failed for booking ${appointment.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
 
       // Notify clinic staff (doctor/physician) about the new booking —
       // general info only (member name + slot), no clinical details.
@@ -632,6 +1125,32 @@ export class BookingService {
         triageFlag: false,
       };
     } catch (err: unknown) {
+      if (err instanceof Error && err.message === 'CHOOSE_PAYMENT') {
+        return {
+          reply: (
+            await this.membershipBookingNote(draft.memberId, lang)
+          ).trim(),
+          triageFlag: false,
+        };
+      }
+      if (err instanceof Error && err.message === 'ALREADY_BOOKED') {
+        return {
+          reply:
+            lang === 'sw'
+              ? 'Tayari una miadi ijayo. Badilisha au ghairi miadi hiyo kwanza.'
+              : 'You already have an upcoming appointment. You can reschedule it if you need another time.',
+          triageFlag: false,
+        };
+      }
+      if (err instanceof Error && err.message === 'PAYMENT_PENDING') {
+        return {
+          reply:
+            lang === 'sw'
+              ? 'Tunasubiri malipo ya miadi yako. Tafadhali wasiliana na kliniki kabla ya kulipa tena.'
+              : 'A consultation payment is already pending. Please check your phone or contact the clinic before paying again.',
+          triageFlag: false,
+        };
+      }
       const isConflict =
         (err instanceof Error && err.message === 'SLOT_CONFLICT') ||
         (typeof err === 'object' &&
@@ -647,13 +1166,17 @@ export class BookingService {
           draft.clinicId,
           scheduledAt,
           3,
+          doctorId,
+          durationMinutes,
         );
-        const altText = alternatives
-          .map(
-            (d) =>
-              `• ${this.format24hTime(d.toFormat('HH:mm'))} on ${this.formatDate(d.toISODate()!, lang)}`,
-          )
-          .join('\n');
+        const altText = this.humanizeList(
+          alternatives.map((d) => {
+            const time = this.format24hTime(d.toFormat('HH:mm'));
+            const date = this.formatDate(d.toISODate()!, lang);
+            return lang === 'sw' ? `${time}, ${date}` : `${time} on ${date}`;
+          }),
+          lang,
+        );
         return {
           reply: t(SLOT_TAKEN, lang, { alternatives: altText }),
           triageFlag: false,
@@ -698,7 +1221,7 @@ export class BookingService {
     }).format(scheduledAt);
     const message =
       `MenoDAO: New booking for ${memberName}` +
-      (service ? ` — ${service}` : '') +
+      (service ? `, ${service}` : '') +
       ` at ${clinic.name} on ${when}. Reply or open the staff area to review.`;
     const smsResult = await this.smsService.sendSms(clinic.ownerPhone, message);
     if (!smsResult.success) {
@@ -708,21 +1231,215 @@ export class BookingService {
     }
   }
 
+  /**
+   * Answer an availability question (e.g. "what open slots are available at
+   * Mikindani clinic this week?") without creating or advancing a booking draft.
+   */
+  async describeAvailability(
+    message: string,
+    lang: BookingLang = 'en',
+    options: { doctorId?: string | null; service?: string | null } = {},
+  ): Promise<string> {
+    const clinics = await this.loadClinics();
+    if (clinics.length === 0) {
+      return t(BOOKING_UNAVAILABLE, lang);
+    }
+
+    const lower = message.toLowerCase();
+    const clinic =
+      clinics.find((c) => lower.includes(c.name.toLowerCase())) ??
+      this.fuzzyMatchClinic(
+        clinics.find((c) =>
+          c.name
+            .toLowerCase()
+            .split(/\s+/)
+            .some((tok) => tok.length > 3 && lower.includes(tok)),
+        )?.name ?? '',
+        clinics,
+      ) ??
+      (clinics.length === 1 ? clinics[0] : null);
+
+    const now = nairobiNow(this.cfg);
+    const rangeDays = this.inferAvailabilityRangeDays(lower);
+    const start = now.startOf('day');
+    const lines: string[] = [];
+
+    const targetClinics = clinic ? [clinic] : clinics.slice(0, 3);
+    for (const c of targetClinics) {
+      const header =
+        lang === 'sw'
+          ? `*${c.name}*: nafasi zinazopatikana:`
+          : `*${c.name}*: available slots:`;
+      lines.push(header);
+      let found = 0;
+      const slotDuration = options.service
+        ? this.getServiceDurationMinutes(options.service)
+        : this.cfg.slotMinutes;
+      for (
+        let dayOffset = 0;
+        dayOffset < rangeDays && found < 12;
+        dayOffset++
+      ) {
+        const day = start.plus({ days: dayOffset });
+        const daySlotsList = this.getClinicDaySlots(
+          c,
+          day.weekday,
+          options.doctorId ?? null,
+        );
+        if (daySlotsList.length === 0) continue;
+        const dayIso = day.toISODate()!;
+        const free: string[] = [];
+        for (const slot of daySlotsList) {
+          const candidate = toScheduledAt(dayIso, slot, this.cfg);
+          if (DateTime.fromJSDate(candidate) <= now) continue;
+          const taken = await this.isSlotTaken(
+            c.id,
+            candidate,
+            options.doctorId ?? null,
+            slotDuration,
+          );
+          if (!taken) free.push(this.format24hTime(slot));
+          if (free.length >= 6) break;
+        }
+        if (free.length > 0) {
+          const dayLabel = this.formatDate(dayIso, lang);
+          lines.push(`• ${dayLabel}: ${free.join(', ')}`);
+          found += free.length;
+        }
+      }
+      if (found === 0) {
+        lines.push(
+          lang === 'sw'
+            ? '• Hakuna nafasi wazi katika kipindi hiki. Jaribu siku nyingine.'
+            : '• No open slots in that window. Try another day or ask me to check further ahead.',
+        );
+      }
+      if (!clinic && targetClinics.length > 1) lines.push('');
+    }
+
+    if (!clinic && clinics.length > 1) {
+      lines.push(
+        lang === 'sw'
+          ? 'Taja kliniki (kwa mfano Mikindani au Palm Beach) ili nikupe nafasi maalum.'
+          : 'Mention a clinic name (for example Mikindani or Palm Beach) and I can narrow it down for you.',
+      );
+    } else {
+      lines.push(
+        lang === 'sw'
+          ? 'Ukitaka, niambie siku na saa unayopendelea nami nikuandikie miadi.'
+          : 'If you want, tell me the day and time you prefer and I can book it for you.',
+      );
+    }
+    return lines.join('\n').trim();
+  }
+
+  private inferAvailabilityRangeDays(lower: string): number {
+    if (/\btoday\b|\bleo\b/.test(lower)) return 1;
+    if (/\btomorrow\b|\bkesho\b/.test(lower)) return 2;
+    if (/\bthis week\b|\bwiki hii\b/.test(lower)) return 7;
+    if (/\bnext week\b|\bwki ijayo\b|\bwkijayo\b/.test(lower)) return 14;
+    if (/\bweek\b|\bwki\b/.test(lower)) return 7;
+    return 7;
+  }
+
+  private isAvailabilityQuestion(message: string): boolean {
+    const lower = message.toLowerCase();
+    const asksAvailability =
+      /\b(available|availability|open slots?|free slots?|openings?|when are you open|working hours|office hours|what times?|which slots?|any slots?)\b/.test(
+        lower,
+      ) ||
+      /(nafasi gani|nafasi zipo|kuna nafasi|mnafungua|muda gani)/.test(lower);
+    const asksToBook =
+      /\b(book|schedule|reserve|sign me up|panga|weka miadi|nataka kuja)\b/.test(
+        lower,
+      );
+    return asksAvailability && !asksToBook;
+  }
+
+  private async isSlotTaken(
+    clinicId: string,
+    scheduledAt: Date,
+    doctorId: string | null = null,
+    durationMinutes: number = this.cfg.slotMinutes,
+  ): Promise<boolean> {
+    const clinic = await this.prisma.clinic.findUnique({
+      where: { id: clinicId },
+      select: { activeDentalChairs: true },
+    });
+    return (
+      (await hasReservationConflict(this.prisma, {
+        clinicId,
+        doctorId,
+        scheduledAt,
+        durationMinutes,
+        chairs: clinic?.activeDentalChairs || 1,
+      })) ||
+      (await this.calendarSync.hasBookingConflict(
+        clinicId,
+        doctorId,
+        scheduledAt,
+        durationMinutes,
+      ))
+    );
+  }
+
   async nextFreeSlots(
     clinicId: string | null,
     fromUtc: Date,
     count: number = 3,
+    doctorId: string | null = null,
+    durationMinutes: number = this.cfg.slotMinutes,
   ): Promise<DateTime[]> {
     const from = DateTime.fromJSDate(fromUtc).setZone(this.cfg.timezone);
-    const slots = daySlots(this.cfg);
     const results: DateTime[] = [];
-    let chairs = 1;
+    let clinic: BotClinic | null = null;
     if (clinicId) {
-      const clinic = await this.prisma.clinic.findUnique({
+      const row = await this.prisma.clinic.findUnique({
         where: { id: clinicId },
-        select: { activeDentalChairs: true },
+        select: {
+          id: true,
+          name: true,
+          activeDentalChairs: true,
+          doctors: {
+            where: { isActive: true },
+            select: {
+              id: true,
+              name: true,
+              title: true,
+              specialty: true,
+              isActive: true,
+              consultationMinutes: true,
+              bufferMinutes: true,
+              availability: {
+                where: { isActive: true },
+                select: {
+                  dayOfWeek: true,
+                  startTime: true,
+                  endTime: true,
+                  isActive: true,
+                },
+              },
+            },
+          },
+          operatingSchedule: {
+            select: {
+              dayOfWeek: true,
+              openTime: true,
+              closeTime: true,
+              isClosed: true,
+            },
+          },
+        },
       });
-      chairs = Math.max(clinic?.activeDentalChairs || 1, 1);
+      if (row) {
+        clinic = {
+          id: row.id,
+          name: row.name,
+          services: [],
+          doctors: row.doctors,
+          operatingSchedule: row.operatingSchedule,
+        } as BotClinic;
+      }
     }
     for (
       let dayOffset = 0;
@@ -731,38 +1448,23 @@ export class BookingService {
     ) {
       const day = from.plus({ days: dayOffset });
       const dayIso = day.toISODate()!;
-      if (!this.cfg.openDays.includes(day.weekday)) continue;
+      const slots = this.getClinicDaySlots(clinic, day.weekday, doctorId);
+      if (slots.length === 0) continue;
       for (const slot of slots) {
         if (results.length >= count) break;
         const candidate = toScheduledAt(dayIso, slot, this.cfg);
         const candidateDt = DateTime.fromJSDate(candidate);
         if (candidateDt <= DateTime.fromJSDate(fromUtc)) continue;
-        if (clinicId) {
-          const windowStart = new Date(
-            candidate.getTime() - this.cfg.slotMinutes * 60_000,
-          );
-          const windowEnd = new Date(
-            candidate.getTime() + this.cfg.slotMinutes * 60_000,
-          );
-          const nearby = await this.prisma.appointment.findMany({
-            where: {
-              clinicId,
-              scheduledAt: { gte: windowStart, lt: windowEnd },
-              status: {
-                in: [AppointmentStatus.BOOKED, AppointmentStatus.RESCHEDULED],
-              },
-            },
-            select: { scheduledAt: true, durationMinutes: true },
-          });
-          const taken = nearby.filter((row) =>
-            this.overlaps(
-              candidate,
-              this.cfg.slotMinutes,
-              row.scheduledAt,
-              row.durationMinutes,
-            ),
-          ).length;
-          if (taken >= chairs) continue;
+        if (
+          clinicId &&
+          (await this.isSlotTaken(
+            clinicId,
+            candidate,
+            doctorId,
+            durationMinutes,
+          ))
+        ) {
+          continue;
         }
         results.push(DateTime.fromJSDate(candidate).setZone(this.cfg.timezone));
       }
@@ -771,16 +1473,6 @@ export class BookingService {
   }
 
   /** Same overlap rule as AppointmentsService.assertSlotFree. */
-  private overlaps(
-    startA: Date,
-    durationA: number,
-    startB: Date,
-    durationB: number,
-  ): boolean {
-    const endA = startA.getTime() + durationA * 60_000;
-    const endB = startB.getTime() + durationB * 60_000;
-    return startA.getTime() < endB && startB.getTime() < endA;
-  }
 
   async bookFromTranscript(
     transcript: string,
@@ -816,6 +1508,7 @@ export class BookingService {
     data: Partial<{
       service: string;
       clinicId: string | null;
+      doctorId: string | null;
       date: string;
       time: string;
       clientName: string;
@@ -831,16 +1524,63 @@ export class BookingService {
     });
   }
 
-  private collectMissingFields(draft: {
-    service: string | null;
-    clinicId: string | null;
-    date: string | null;
-    time: string | null;
-    clientName: string | null;
-  }): string[] {
+  /**
+   * Resolve a doctor reply from ASK_DOCTOR: "2", "Dr. Achieng", "Achieng", …
+   * Only active doctors are selectable; fall back to all when none are active.
+   */
+  private parseDoctorSelection(
+    text: string,
+    doctors: BotDoctor[],
+  ): BotDoctor | null {
+    const trimmed = (text ?? '').trim();
+    if (!trimmed) return null;
+    const active = doctors.filter((doctor) => doctor.isActive !== false);
+    const pool = active.length > 0 ? active : doctors;
+
+    const numbered = trimmed.match(/^(\d{1,2})\b/);
+    if (numbered) {
+      const index = Number(numbered[1]) - 1;
+      if (index >= 0 && index < pool.length) return pool[index];
+      return null;
+    }
+
+    const namePart = trimmed
+      .toLowerCase()
+      .replace(/^(dr|doctor)\.?\s+/, '')
+      .trim();
+    if (namePart.length < 3) return null;
+    return (
+      pool.find((doctor) => doctor.name.toLowerCase().includes(namePart)) ??
+      pool.find((doctor) => namePart.includes(doctor.name.toLowerCase())) ??
+      null
+    );
+  }
+
+  private collectMissingFields(
+    draft: {
+      service: string | null;
+      clinicId: string | null;
+      doctorId: string | null;
+      date: string | null;
+      time: string | null;
+      clientName: string | null;
+    },
+    clinics: BotClinic[],
+  ): string[] {
     const missing: string[] = [];
-    if (!draft.service) missing.push('service');
     if (!draft.clinicId) missing.push('clinic');
+    if (!draft.service) missing.push('service');
+    const clinic = draft.clinicId
+      ? (clinics.find((c) => c.id === draft.clinicId) ?? null)
+      : null;
+    const doctorValid = draft.doctorId
+      ? (clinic?.doctors ?? []).some(
+          (doctor) => doctor.id === draft.doctorId && doctor.isActive !== false,
+        )
+      : false;
+    if ((clinic?.doctors.length ?? 0) > 0 && !doctorValid) {
+      missing.push('doctor');
+    }
     if (!draft.date || !draft.time) missing.push('datetime');
     if (!draft.clientName) missing.push('name');
     return missing;
@@ -852,6 +1592,7 @@ export class BookingService {
     draft: {
       service: string | null;
       clinicId: string | null;
+      doctorId: string | null;
       date: string | null;
       time: string | null;
       clientName: string | null;
@@ -859,33 +1600,33 @@ export class BookingService {
     clinics: BotClinic[],
   ): string {
     switch (field) {
-      case 'service':
-        if (clinics.length === 0) return t(ASK_SERVICE, lang);
+      case 'doctor':
+        if (clinics.length === 0) return t(ASK_DOCTOR, lang);
         if (draft.clinicId) {
           const clinic = clinics.find((c) => c.id === draft.clinicId) ?? null;
-          const services =
-            clinic && clinic.services.length > 0
-              ? clinic.services
-              : Array.from(new Set(clinics.flatMap((c) => c.services)));
-          if (services.length > 0) {
-            return t(ASK_SERVICE_CHOICE, lang, {
-              serviceList: services.map((s, i) => `${i + 1}. ${s}`).join('\n'),
-            });
+          const doctors =
+            clinic?.doctors.filter((d) => d.isActive !== false) ??
+            (clinic ? clinic.doctors : []);
+          if (doctors.length > 0) {
+            const doctorList = this.humanizeList(
+              doctors.map(
+                (d) => `${d.name}${d.specialty ? ` (${d.specialty})` : ''}`,
+              ),
+              lang,
+            );
+            return t(ASK_DOCTOR, lang, { doctorList });
           }
         }
-        return t(ASK_SERVICE_CHOICE, lang, {
-          serviceList:
-            clinics
-              .flatMap((c) => c.services)
-              .filter((s, i, arr) => arr.indexOf(s) === i)
-              .map((s, i) => `${i + 1}. ${s}`)
-              .join('\n') ||
-            'Cleaning\nCheck-up\nFilling\nExtraction\nWhitening\nX-Ray',
-        });
+        return t(ASK_DOCTOR, lang);
+      case 'service':
+        return t(ASK_SERVICE, lang);
       case 'clinic':
         if (clinics.length === 0) return t(BOOKING_UNAVAILABLE, lang);
         return t(ASK_CLINIC, lang, {
-          clinicList: clinics.map((c, i) => `${i + 1}. ${c.name}`).join('\n'),
+          clinicList: this.humanizeList(
+            clinics.map((c) => c.name),
+            lang,
+          ),
         });
       case 'datetime':
         return t(ASK_DATE_TIME, lang);
@@ -894,6 +1635,16 @@ export class BookingService {
       default:
         return t(ASK_SERVICE, lang);
     }
+  }
+
+  /** Turn a list into a sentence fragment instead of a numbered menu. */
+  private humanizeList(items: string[], lang: BookingLang = 'en'): string {
+    const joiner = lang === 'sw' ? 'na' : 'and';
+    const values = items.map((item) => item.trim()).filter(Boolean);
+    if (values.length === 0) return '';
+    if (values.length === 1) return values[0];
+    if (values.length === 2) return `${values[0]} ${joiner} ${values[1]}`;
+    return `${values.slice(0, -1).join(', ')} ${joiner} ${values[values.length - 1]}`;
   }
 
   private buildSlotError(

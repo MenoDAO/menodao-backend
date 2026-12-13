@@ -1,3 +1,4 @@
+import { DoctorWhatsappModule } from '../bot/doctor/doctor-whatsapp.module';
 import { Module } from '@nestjs/common';
 import { VisitsController } from './visits.controller';
 import { VisitsService } from './visits.service';
@@ -15,6 +16,7 @@ import { AppointmentsModule } from '../appointments/appointments.module';
     SmsModule,
     StaffModule,
     AppointmentsModule,
+    DoctorWhatsappModule,
   ],
   controllers: [VisitsController],
   providers: [VisitsService],

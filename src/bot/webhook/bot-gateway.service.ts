@@ -1,3 +1,5 @@
+import { Optional } from '@nestjs/common';
+import { DoctorWhatsappService } from '../doctor/doctor-whatsapp.service';
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return -- provider payloads are untyped JSON */
 import { createHash } from 'crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
@@ -10,13 +12,20 @@ import { FlaresendApiClient } from '../whatsapp-clients/flaresend-api.client';
 import { WaboxappApiClient } from '../whatsapp-clients/waboxapp-api.client';
 import { WhatsappApiClient } from '../whatsapp-clients/whatsapp-api.client';
 import { BotIdentityService } from '../identity/bot-identity.service';
-import { BotOnboardingService } from '../onboarding/bot-onboarding.service';
 import { BotChatService } from '../chat/bot-chat.service';
+import { BotMembershipPaymentService, matchMembershipConfirmation, paymentQuoteReference, type MembershipPaymentScope } from '../account/bot-membership-payment.service';
 import { BotMemberDataService } from '../account/bot-member-data.service';
 import { AdminWhatsappAccessService } from '../admin/admin-whatsapp-access.service';
+import { FieldDataService } from '../field-data/field-data.service';
+import { VoucherService } from '../../voucher/voucher.service';
 import { FlaresendWebhookPayload } from './flaresend-webhook.types';
 import { WaboxappWebhookPayload } from './waboxapp-webhook.types';
 import { WhatsappWebhookPayload } from './whatsapp-webhook.types';
+import {
+  extractFlaresendAudio,
+  extractFlaresendFieldMedia,
+  type FlaresendMedia,
+} from './flaresend-media.util';
 
 const WABOXAPP_INBOUND_DEDUPE_TTL_MS = 30_000;
 const MAX_TRACKED_WABOXAPP_INBOUND_MESSAGES = 1_000;
@@ -32,25 +41,6 @@ const DEFAULT_FALLBACK_REPLY =
   'Samahani, kuna hitilafu ya muda kwenye mfumo wetu. Tafadhali jaribu tena baada ya dakika chache. ' +
   'Sorry, we are having a temporary problem. Please try again in a few minutes.';
 
-const ONBOARDING_WELCOME_MENU =
-  'Kariba! 👋 Welcome to MenoDAO. Dr. Papi is here to help with your oral health.\n\n' +
-  'Reply with a number to choose:\n' +
-  '1️⃣ Book an appointment\n' +
-  '2️⃣ Health information / symptoms\n' +
-  '3️⃣ Help with my MenoDAO account';
-
-const ONBOARDING_MENU_PROMPT =
-  'Please reply with 1, 2 or 3 to continue:\n' +
-  '1️⃣ Book an appointment\n' +
-  '2️⃣ Health information / symptoms\n' +
-  '3️⃣ Help with my MenoDAO account';
-
-interface OnboardingMenuChoice {
-  key: 'BOOKING' | 'HEALTH' | 'HELP';
-  /** Canonical phrasing used when the member only replies with the menu number. */
-  phrase: string;
-}
-
 /** Everything needed to attach an outbound message to its conversation. */
 interface ChatContext {
   memberId: string;
@@ -65,6 +55,11 @@ interface ChatContext {
  * /whatsapp/webhook (signature-guarded) unless explicitly routed through
  * BOT_META_WEBHOOK_ENABLED.
  */
+export function isWhatsappStopRequest(message: string): boolean {
+  const text = message.trim().toLowerCase().replace(/[’‘]/g, "'").replace(/[.!?]+$/, '');
+  return /^(?:(?:no[,]? )?please[,]? )?(?:stop|unsubscribe|renewal reminders off|leave me alone|(?:stop|quit) (?:texting|messaging|contacting) me(?: (?:again|now|please))?|(?:stop|quit) sending (?:me|these|this)(?: .*)?|(?:do not|don't) (?:text|message|contact|send me)\b.*|no more (?:messages|texts|reminders)|acha kunitumia ujumbe|usinitumie ujumbe tena)(?:,? please)?$/.test(text);
+}
+
 @Injectable()
 export class BotGatewayService {
   private readonly logger = new Logger(BotGatewayService.name);
@@ -76,15 +71,18 @@ export class BotGatewayService {
     private readonly configService: ConfigService,
     private readonly voicePipelineService: VoicePipelineService,
     private readonly identity: BotIdentityService,
-    private readonly onboardingService: BotOnboardingService,
     private readonly chatService: BotChatService,
     private readonly memberDataService: BotMemberDataService,
+    private readonly membershipPayments: BotMembershipPaymentService,
     private readonly adminAccess: AdminWhatsappAccessService,
+    private readonly fieldDataService: FieldDataService,
+    private readonly voucherService: VoucherService,
     @Inject(WHATSAPP_CLIENT)
     private readonly whatsappClient: IWhatsappClient,
     private readonly metaApiClient: WhatsappApiClient,
     private readonly flaresendClient: FlaresendApiClient,
     private readonly waboxappClient: WaboxappApiClient,
+    @Optional() private readonly doctorWhatsapp?: DoctorWhatsappService,
   ) {}
 
   public normalizePhoneNumber(phone: string): string {
@@ -210,8 +208,9 @@ export class BotGatewayService {
     const phoneHint = this.extractPhoneHint(data);
     const contactName = data.pushName || data.name || undefined;
     const messageText = this.extractFlaresendMessageText(data as any);
-    const isAudio = Boolean(data.message?.audioMessage);
-    if (!isAudio && !messageText) return;
+    const audioMedia = extractFlaresendAudio(data as any);
+    const fieldMedia = extractFlaresendFieldMedia(data as any);
+    if (!audioMedia && !fieldMedia && !messageText) return;
 
     // FlareSend retries a delivery when it does not see a fast 2xx, and the
     // controller acknowledges before processing finishes. Drop repeats so a
@@ -243,7 +242,21 @@ export class BotGatewayService {
     );
 
     try {
-      if (isAudio) {
+      if (audioMedia) {
+        const doctor = await this.doctorWhatsapp?.matchSender(whatsappId, payload.instanceId);
+        if (doctor && this.doctorWhatsapp) {
+          const reply = await this.doctorWhatsapp.handleVoice(doctor, async () => {
+            const media = await this.flaresendClient.downloadMediaDescriptor(
+              audioMedia.descriptor, data.id, audioMedia.mimeType,
+            );
+            return media?.buffer ?? null;
+          });
+          if (reply) {
+            await this.flaresendClient.sendTextMessage(whatsappId, reply, payload.instanceId);
+            return;
+          }
+        }
+
         const member = await this.identity.resolveMember({
           phoneDigitsFallback: this.isLid(whatsappId)
             ? (phoneHint ?? undefined)
@@ -265,9 +278,59 @@ export class BotGatewayService {
             instanceProviderId: payload.instanceId ?? null,
           });
         }
+
+        const audioSource = await this.flaresendClient.downloadMediaDescriptor(
+          audioMedia.descriptor,
+          data.id,
+          audioMedia.mimeType,
+        );
+        if (!audioSource) {
+          this.logger.warn(
+            `FlareSend audio download failed for ${recipientPhone}; media keys=${Object.keys(
+              audioMedia.descriptor || {},
+            )
+              .slice(0, 20)
+              .join(',')}`,
+          );
+        }
+        if (audioSource) {
+          try {
+            const result = await this.voicePipelineService.processVoicePipeline(
+              audioSource.buffer,
+              recipientPhone,
+              undefined,
+              member?.preferredLanguage,
+              data.id,
+            );
+            await this.sendTextSafely(
+              recipientPhone,
+              result.patientMessage ||
+                this.voiceFallback(member?.preferredLanguage),
+              member
+                ? {
+                    memberId: member.id,
+                    contactId: whatsappId,
+                    instanceProviderId: payload.instanceId,
+                  }
+                : undefined,
+            );
+            return;
+          } catch (error) {
+            this.logger.error(
+              `FlareSend audio handling failed for ${recipientPhone}: ${error}`,
+            );
+          }
+        }
+
+        const diagKeys = Object.keys(audioMedia.descriptor || {})
+          .filter((k) => /url|id|key|direct|mime|base64|media/i.test(k))
+          .slice(0, 4)
+          .join('+')
+          .slice(0, 24);
         await this.sendTextSafely(
           recipientPhone,
-          'Samahani, hatuwezi kusikiliza ujumbe wa sauti kwa sasa. Tafadhali andika ujumbe wako kwa maneno au upige simu kliniki. Asante!',
+          this.voiceFallback(member?.preferredLanguage) +
+            ` (ref: voice-download:${diagKeys || 'no-desc'})`,
           member
             ? {
                 memberId: member.id,
@@ -276,6 +339,17 @@ export class BotGatewayService {
               }
             : undefined,
         );
+        return;
+      }
+      if (fieldMedia) {
+        await this.handleFlaresendFieldMedia({
+          payload,
+          data,
+          whatsappId,
+          phoneHint,
+          contactName,
+          fieldMedia,
+        });
         return;
       }
       if (!messageText) return;
@@ -291,6 +365,86 @@ export class BotGatewayService {
       // Let the next retry try again rather than swallowing the message.
       this.recentFlaresendInboundMessages.delete(dedupeKey);
       throw error;
+    }
+  }
+
+  private async handleFlaresendFieldMedia(params: {
+    payload: FlaresendWebhookPayload;
+    data: any;
+    whatsappId: string;
+    phoneHint?: string;
+    contactName?: string;
+    fieldMedia: FlaresendMedia;
+  }): Promise<void> {
+    const { payload, data, whatsappId, phoneHint, contactName, fieldMedia } = params;
+    const member = await this.identity.resolveMember({
+      phoneDigitsFallback: this.isLid(whatsappId)
+        ? (phoneHint ?? undefined)
+        : whatsappId,
+      whatsappId,
+    });
+    const recipientPhone =
+      member?.phoneNumber ?? (this.isLid(whatsappId) ? undefined : whatsappId);
+
+    if (member) {
+      await this.chatService.recordInbound({
+        contactId: whatsappId,
+        contactName,
+        memberId: member.id,
+        content: `[field ${fieldMedia.kind.toLowerCase()} received]`,
+        contentType: fieldMedia.kind,
+        providerMessageId: data.id ?? null,
+        instanceProviderId: payload.instanceId ?? null,
+      });
+    }
+
+    const media = await this.flaresendClient.downloadMediaDescriptor(
+      fieldMedia.descriptor,
+      data.id,
+      fieldMedia.mimeType,
+    );
+    if (!media) {
+      if (recipientPhone) {
+        await this.sendTextSafely(
+          recipientPhone,
+          'Samahani, hatukuweza kupakua faili hii. Tafadhali tuma tena. ' +
+            'Sorry, we could not download this file. Please send it again.',
+          member
+            ? {
+                memberId: member.id,
+                contactId: whatsappId,
+                instanceProviderId: payload.instanceId,
+              }
+            : undefined,
+        );
+      }
+      return;
+    }
+
+    const result = await this.fieldDataService.ingestMedia({
+      phoneCandidates: [whatsappId, phoneHint, member?.phoneNumber],
+      memberId: member?.id,
+      providerMessageId: data.id ?? null,
+      whatsappId,
+      kind: fieldMedia.kind,
+      mimeType: media.mimeType,
+      buffer: media.buffer,
+      caption: fieldMedia.caption ?? null,
+      originalFilename: media.originalFilename,
+    });
+
+    if (recipientPhone) {
+      await this.sendTextSafely(
+        recipientPhone,
+        result.reply,
+        member
+          ? {
+              memberId: member.id,
+              contactId: whatsappId,
+              instanceProviderId: payload.instanceId,
+            }
+          : undefined,
+      );
     }
   }
 
@@ -323,12 +477,19 @@ export class BotGatewayService {
     const normalizedPhone = this.normalizePhoneNumber(message.from);
     if (message.type === 'audio' && message.audio?.id) {
       try {
+        const member = await this.identity.resolveMember({
+          phoneDigitsFallback: normalizedPhone,
+          whatsappId: normalizedPhone,
+        });
         const audioBuffer = await this.metaApiClient.downloadMedia(
           message.audio.id,
         );
         const result = await this.voicePipelineService.processVoicePipeline(
           audioBuffer,
           normalizedPhone,
+          undefined,
+          member?.preferredLanguage,
+          message.audio.id,
         );
         const replyText =
           result.patientMessage || 'Ujumbe wako wa sauti umepokelewa. Asante!';
@@ -340,7 +501,7 @@ export class BotGatewayService {
         );
         await this.sendTextSafely(
           normalizedPhone,
-          'Samahani, hatukuweza kusikiliza ujumbe wako wa sauti vizuri. Tafadhali jaribu kutuma tena au uandike kwa maneno.',
+          'Samahani, hatukuweza kusikiliza ujumbe wako wa sauti vizuri. Tafadhali jaribu kutuma tena au uandike kwa maneno. (ref: voice-meta)',
         );
         return;
       }
@@ -378,6 +539,17 @@ export class BotGatewayService {
       /* non-fatal */
     }
 
+    const doctor = await this.doctorWhatsapp?.matchSender(senderId, instanceProviderId);
+    if (doctor && this.doctorWhatsapp) {
+      const reply = await this.doctorWhatsapp.handleText(doctor, messageText);
+      if (reply) {
+        await this.flaresendClient.sendTextMessage(senderId, reply, instanceProviderId);
+        return;
+      }
+    } else if (/^doctor pair\b/i.test(messageText.trim())) {
+      return;
+    }
+
     // An admin can use the same phone as their member account. Admin mode is
     // explicit (`ADMIN`), and once entered all follow-ups stay in admin mode
     // until EXIT/expiry. This runs before member resolution so an admin phone
@@ -412,30 +584,30 @@ export class BotGatewayService {
       instanceProviderId,
     };
 
-    // Persist the member's side of the conversation before we reply, so a
-    // failure further down still leaves an auditable transcript.
-    await this.chatService.recordInbound({
-      contactId: senderId,
-      contactName,
-      memberId: member.id,
-      content: messageText,
-      providerMessageId: messageId || null,
-      instanceProviderId,
-    });
+    const stop = isWhatsappStopRequest(messageText);
+    const resume = /^renewal reminders on[.!]?$/i.test(messageText.trim());
+    if (stop || resume) {
+      const changed = await this.prisma.member.updateMany({
+        where: { id: member.id, whatsappUnsubscribedAt: stop ? null : { not: null } },
+        data: { whatsappUnsubscribedAt: stop ? new Date() : null },
+      });
+      if (stop && !changed.count) return;
+      const sw = member.preferredLanguage === 'sw';
+      const reply = stop
+        ? (sw ? 'Nimesitisha ujumbe wa kiotomatiki wa WhatsApp.' : 'I’ve stopped automated WhatsApp messages.')
+        : (sw ? 'Ujumbe wa kiotomatiki wa WhatsApp umewashwa.' : 'Automated WhatsApp messages are on.');
+      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      return;
+    }
 
-    // New / unverified WhatsApp numbers start in the onboarding state machine;
-    // known (verified) members proceed straight to the AI reply path.
-    if (!member.isVerified) {
-      const session = await this.onboardingService.getSession(member.id);
-      if (!session || session.status === 'IN_PROGRESS') {
-        await this.handleOnboardingTurn({
-          memberId: member.id,
-          recipientPhone: member.phoneNumber,
-          messageText,
-          senderId,
-          chatContext,
-          preferredLanguage: member.preferredLanguage ?? 'en',
-        });
+    if (/^caption\s/i.test(messageText.trim())) {
+      const reply = await this.fieldDataService.addCaption(
+        [senderId, fallbackPhone, member.phoneNumber],
+        senderId,
+        messageText,
+      );
+      if (reply) {
+        await this.sendTextSafely(member.phoneNumber, reply);
         return;
       }
     }
@@ -452,6 +624,132 @@ export class BotGatewayService {
         trimmed,
       );
       await this.sendTextSafely(member.phoneNumber, result.reply, chatContext);
+      return;
+    }
+
+    const restartPayment = (scope: MembershipPaymentScope) =>
+      this.memberDataService.handleRequest({ id: member.id, phoneNumber: member.phoneNumber }, scope);
+
+    if (/^(?:please )?(?:retry(?: (?:my |the )?payment)?|try (?:the )?payment again)[.!]?$/i.test(trimmed)) {
+      const reply = await this.membershipPayments.retry(member.id, restartPayment);
+      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      return;
+    }
+
+    const confirmation = matchMembershipConfirmation(trimmed);
+    const shortConfirmation = /^(?:please )?(?:pay|proceed|confirm)(?: please)?[.!]?$/i.test(trimmed);
+    const latestQuote = (shortConfirmation || (confirmation && !confirmation[1]))
+      ? paymentQuoteReference(await this.chatService.latestSentReply(chatContext))
+      : null;
+    if (confirmation || (shortConfirmation && latestQuote)) {
+      const reply = await this.membershipPayments.confirm(
+        member.id, confirmation?.[1] ?? latestQuote?.code, restartPayment,
+      );
+      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      return;
+    }
+
+    const waitingForVerification = await this.memberDataService.pendingPaymentVerificationReply(member.id, trimmed);
+    if (waitingForVerification) {
+      await this.sendTextSafely(member.phoneNumber, waitingForVerification, chatContext);
+      return;
+    }
+
+    if (this.membershipPayments.isPlanFollowUp(trimmed)) {
+      const quote = await this.membershipPayments.paymentPromptReply(member.id);
+      if (quote) {
+        await this.sendTextSafely(member.phoneNumber, quote, chatContext);
+        return;
+      }
+    }
+
+    // Payer numbers and confirmation codes are kept out of the chat archive.
+    const payer = /^pay from(?:\s+(.+))?$/i.exec(trimmed);
+    const alternative = await this.membershipPayments.acceptPayerReply(member.id, trimmed, restartPayment);
+    if (payer || alternative) {
+      const reply = alternative ?? await this.membershipPayments.changePayer(member.id, payer?.[1] ?? '');
+      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      return;
+    }
+
+    if (/\b(?:stk|m-?pesa|payment)\b.*\bprompt\b|\b(?:send|trigger|receive|got|get)\b.*\bprompt\b/i.test(trimmed)) {
+      const quote = await this.membershipPayments.paymentPromptReply(member.id);
+      const previous = quote ? null : await this.membershipPayments.recentPaymentRequest(member.id);
+      if (quote) {
+        await this.sendTextSafely(member.phoneNumber, quote, chatContext);
+        return;
+      }
+      if (previous) {
+        await this.sendTextSafely(member.phoneNumber, await restartPayment(previous), chatContext);
+        return;
+      }
+      if (/\b(?:stk|m-?pesa)\b/i.test(trimmed)) {
+        await this.sendTextSafely(
+          member.phoneNumber,
+          'I can send an M-Pesa prompt once you verify and confirm the amount. Tell me your plan and billing period, for example “Bronze monthly”, or say “pay membership” for your existing plan.',
+        );
+        return;
+      }
+    }
+
+    // Persist the member's side of the conversation before we reply, so a
+    // failure further down still leaves an auditable transcript.
+    await this.chatService.recordInbound({
+      contactId: senderId,
+      contactName,
+      memberId: member.id,
+      content: messageText,
+      providerMessageId: messageId || null,
+      instanceProviderId,
+    });
+
+    if (
+      await this.handleVoucherMessage({
+        member,
+        recipientPhone: member.phoneNumber,
+        messageText,
+        chatContext,
+      })
+    ) {
+      return;
+    }
+
+    if (/^(?:membership options|membership plans|vifurushi vya uanachama)[.!?]?$/i.test(trimmed)) {
+      await this.sendTextSafely(
+        member.phoneNumber,
+        this.membershipPayments.describePlans(),
+        chatContext,
+      );
+      return;
+    }
+
+    if (/\b(?:donate|donation|support the foundation)\b/i.test(trimmed)) {
+      await this.sendTextSafely(member.phoneNumber,
+        'Thank you for wanting to support the Dr. Papi Foundation. Donations are optional and separate from membership. You can reach the Foundation at info@drpapifoundation.org.',
+        chatContext,
+      );
+      return;
+    }
+
+    const membershipScope = this.membershipPayments.detectRequest(trimmed) ??
+      (this.membershipPayments.isPlanFollowUp(trimmed)
+        ? this.membershipPayments.planFollowUpScope(
+            trimmed,
+            await this.chatService.latestSentReply(chatContext),
+          )
+        : null);
+    if (membershipScope) {
+      const reply = await this.memberDataService.handleRequest(
+        { id: member.id, phoneNumber: member.phoneNumber },
+        membershipScope,
+      );
+      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      return;
+    }
+
+    const planChoice = this.membershipPayments.planChoiceReply(trimmed);
+    if (planChoice) {
+      await this.sendTextSafely(member.phoneNumber, planChoice, chatContext);
       return;
     }
 
@@ -472,102 +770,6 @@ export class BotGatewayService {
       senderId,
     });
     await this.sendTextSafely(member.phoneNumber, replyText, chatContext);
-  }
-
-  /**
-   * Onboarding state machine — drives a new member from the welcome menu to a
-   * resolved intent. The member's own words are handed to the AI pipeline once
-   * a menu option is recognised, so the rest of the bot behaves normally.
-   */
-  private async handleOnboardingTurn(params: {
-    memberId: string;
-    recipientPhone: string;
-    messageText: string;
-    senderId: string;
-    chatContext: ChatContext;
-    preferredLanguage?: string;
-  }): Promise<void> {
-    const { memberId, recipientPhone, messageText, chatContext } = params;
-    const preferredLanguage = params.preferredLanguage ?? 'en';
-    const session = await this.onboardingService.start(
-      memberId,
-      preferredLanguage,
-    );
-
-    if (session.step === 'WELCOME') {
-      await this.onboardingService.setStep(memberId, 'INTEREST', {
-        source: 'welcome',
-        language: preferredLanguage,
-        welcomeSentAt: new Date().toISOString(),
-      });
-      await this.sendTextSafely(
-        recipientPhone,
-        ONBOARDING_WELCOME_MENU,
-        chatContext,
-      );
-      return;
-    }
-
-    const choice = this.resolveMenuChoice(messageText);
-    if (!choice) {
-      await this.sendTextSafely(
-        recipientPhone,
-        ONBOARDING_MENU_PROMPT,
-        chatContext,
-      );
-      return;
-    }
-
-    await this.onboardingService.setStep(memberId, 'MENU', {
-      choice: choice.key,
-      selectedAt: new Date().toISOString(),
-    });
-
-    // A bare menu number carries no intent — use the canonical phrasing.
-    const aiInput = /^[123]$/.test(messageText.trim())
-      ? choice.phrase
-      : messageText;
-
-    const replyText = await this.generateReplyText({
-      memberId,
-      recipientPhone,
-      messageText: aiInput,
-      senderId: params.senderId,
-    });
-    await this.sendTextSafely(recipientPhone, replyText, chatContext);
-    await this.onboardingService.complete(memberId);
-  }
-
-  private resolveMenuChoice(messageText: string): OnboardingMenuChoice | null {
-    const text = (messageText ?? '').trim().toLowerCase();
-    if (!text) return null;
-    if (
-      /^(1|book|booking|appointment|miadi|ninapenda kupanga|book\s+appointment)/.test(
-        text,
-      )
-    ) {
-      return {
-        key: 'BOOKING',
-        phrase: 'I want to book an appointment at a MenoDAO clinic.',
-      };
-    }
-    if (
-      /^(2|health|info|information|symptom|symptoms|pain|toothache|afya|maumivu)/.test(
-        text,
-      )
-    ) {
-      return {
-        key: 'HEALTH',
-        phrase: 'I have a question about my dental health.',
-      };
-    }
-    if (/^(3|help|support|account|memb|msaada)/.test(text)) {
-      return {
-        key: 'HELP',
-        phrase: 'I need help with my MenoDAO account.',
-      };
-    }
-    return null;
   }
 
   /** Shared reply generation: static override (if configured) or the AI pipeline. */
@@ -621,6 +823,94 @@ export class BotGatewayService {
   }
 
   /** Outbound send that never breaks the conversation state machine. */
+  private extractVoucherCode(messageText: string): string | null {
+    const normalized = String(messageText ?? '').toUpperCase();
+    const matches = normalized.match(/\b[A-Z0-9]{2,12}-[A-HJ-NP-Z2-9]{5}\b/g);
+    if (!matches?.length) return null;
+    return matches[0] ?? null;
+  }
+
+  private isVoucherIntent(messageText: string): boolean {
+    const text = String(messageText ?? '').toLowerCase();
+    return /\b(voucher|vocha|redeem|kubadilisha|tumia vocha|care code|discount code)\b/.test(
+      text,
+    );
+  }
+
+  private async handleVoucherMessage(params: {
+    member: { id: string; phoneNumber: string; fullName?: string | null; name?: string | null };
+    recipientPhone: string;
+    messageText: string;
+    chatContext: ChatContext;
+  }): Promise<boolean> {
+    const code = this.extractVoucherCode(params.messageText);
+    const hasIntent = this.isVoucherIntent(params.messageText);
+    if (!code && !hasIntent) return false;
+    if (!code) {
+      await this.sendTextSafely(
+        params.recipientPhone,
+        'Please send the voucher code in the format SMILE-XXXXX so I can check or redeem it.',
+        params.chatContext,
+      );
+      return true;
+    }
+
+    try {
+      const normalized = code.trim().toUpperCase();
+      const verification = await this.voucherService.verifyPublic(normalized);
+      const redeemRequested = /^(?:please\s+)?(?:redeem|tumia)(?:\s+(?:voucher|vocha))?\s+[a-z0-9]+-[a-z0-9]+[.!]?$/i.test(params.messageText.trim());
+
+      if (!verification.valid || !redeemRequested) {
+        const reply = verification.valid
+          ? `Voucher ${normalized} is valid and unused. To use it now, reply “redeem ${normalized}”.`
+          : verification.status === 'REDEEMED'
+            ? `Voucher ${normalized} has already been redeemed.`
+            : verification.status
+              ? `Voucher ${normalized} is ${verification.status.toLowerCase()}.`
+              : `I couldn’t find voucher ${normalized}. Please check the code and try again.`;
+        await this.sendTextSafely(params.recipientPhone, reply, params.chatContext);
+        return true;
+      }
+
+      const redeemed = await this.voucherService.redeemByCode(normalized, {
+        redeemedBy:
+          params.member.name ||
+          params.member.fullName ||
+          params.member.phoneNumber,
+        notes: `Redeemed via WhatsApp bot by member ${params.member.id}`,
+      });
+      const status = String((redeemed as any)?.status ?? '');
+      if (status === 'REDEEMED') {
+        await this.sendTextSafely(
+          params.recipientPhone,
+          `Voucher ${normalized} is marked as redeemed. If you need help using it for care, reply “book an appointment”.`,
+          params.chatContext,
+        );
+        return true;
+      }
+
+      await this.sendTextSafely(
+        params.recipientPhone,
+        `Voucher ${normalized} cannot be redeemed right now (${status.toLowerCase() || 'unavailable'}). Please contact support for help.`,
+        params.chatContext,
+      );
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        `Voucher bot handling failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      if (hasIntent || params.messageText.trim().toUpperCase() === code) {
+        await this.sendTextSafely(
+          params.recipientPhone,
+          'I could not process that voucher right now. Please try again or contact support.',
+          params.chatContext,
+        );
+        return true;
+      }
+      return false;
+    }
+  }
+
   private async sendTextSafely(
     recipientPhone: string,
     replyText: string,
@@ -710,5 +1000,62 @@ export class BotGatewayService {
       return normalized;
     }
     return undefined;
+  }
+
+  private async extractFlaresendAudioSource(
+    audio: any,
+  ): Promise<{ buffer: Buffer; mediaId?: string } | null> {
+    if (!audio || typeof audio !== 'object') return null;
+
+    const mediaId =
+      typeof audio.id === 'string'
+        ? audio.id
+        : typeof audio.mediaId === 'string'
+          ? audio.mediaId
+          : undefined;
+
+    if (typeof audio.data === 'string' && audio.data.trim()) {
+      try {
+        return { buffer: Buffer.from(audio.data.trim(), 'base64'), mediaId };
+      } catch {
+        return null;
+      }
+    }
+    if (typeof audio.base64 === 'string' && audio.base64.trim()) {
+      try {
+        return { buffer: Buffer.from(audio.base64.trim(), 'base64'), mediaId };
+      } catch {
+        return null;
+      }
+    }
+
+    const url =
+      typeof audio.url === 'string'
+        ? audio.url
+        : typeof audio.mediaUrl === 'string'
+          ? audio.mediaUrl
+          : typeof audio.downloadUrl === 'string'
+            ? audio.downloadUrl
+            : null;
+
+    if (url) {
+      try {
+        const response = await fetch(url);
+        if (!response.ok) return null;
+        const arrayBuffer = await response.arrayBuffer();
+        return { buffer: Buffer.from(arrayBuffer), mediaId };
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
+  }
+
+  private voiceFallback(preferredLanguage?: string | null): string {
+    if ((preferredLanguage || '').toLowerCase().startsWith('sw')) {
+      return 'Samahani, hatuwezi kusikiliza ujumbe wa sauti kwa sasa. Tafadhali andika ujumbe wako kwa maneno au upige simu kliniki. Asante! (ref: voice-download)';
+    }
+    return 'Sorry, voice notes are not available on this channel right now. Please type your message or call the clinic. Thank you!';
   }
 }

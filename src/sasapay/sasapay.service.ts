@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
@@ -18,11 +19,12 @@ export interface SasaPayC2BRequest {
   TransactionDesc: string;
   AccountReference: string;
   Currency: string;
-  Amount: number;
+  Amount: string;
   CallBackURL: string;
 }
 
 export interface SasaPayC2BResponse {
+  requestRejected?: boolean;
   status: boolean;
   detail: string;
   MerchantRequestID?: string;
@@ -246,6 +248,25 @@ export class SasaPayService {
     }
   }
 
+  private stkCallbackToken(reference: string): string {
+    return createHmac('sha256', this.clientSecret)
+      .update(`menodao-stk-callback:${reference}`)
+      .digest('hex');
+  }
+
+  verifyStkCallback(reference: string, token: string): boolean {
+    if (
+      !this.clientSecret ||
+      !/^menodao_[a-z0-9]+$/i.test(reference) ||
+      !/^[a-f0-9]{64}$/i.test(token)
+    )
+      return false;
+    return timingSafeEqual(
+      Buffer.from(this.stkCallbackToken(reference), 'hex'),
+      Buffer.from(token, 'hex'),
+    );
+  }
+
   /**
    * C2B: Request payment from customer via M-Pesa STK Push
    */
@@ -257,7 +278,7 @@ export class SasaPayService {
   ): Promise<SasaPayC2BResponse> {
     const token = await this.getAccessToken();
     const normalizedPhone = this.normalizePhoneNumber(phoneNumber);
-    const callbackUrl = `${this.callbackBaseUrl}/contributions/callback`;
+    const callbackUrl = `${this.callbackBaseUrl}/contributions/callback/stk/${accountReference}/${this.stkCallbackToken(accountReference)}`;
 
     const requestBody: SasaPayC2BRequest = {
       MerchantCode: this.merchantCode,
@@ -266,12 +287,12 @@ export class SasaPayService {
       TransactionDesc: description,
       AccountReference: accountReference,
       Currency: 'KES',
-      Amount: Math.round(amount),
+      Amount: amount.toFixed(2),
       CallBackURL: callbackUrl,
     };
 
     this.logger.log(
-      `C2B STK Push: phone=${normalizedPhone}, amount=${amount}, ref=${accountReference}, callback=${callbackUrl}`,
+      `C2B STK Push: payer ending in ${normalizedPhone.slice(-4)}, amount=${amount}`,
     );
 
     try {
@@ -279,6 +300,7 @@ export class SasaPayService {
         `${this.baseUrl}/api/v1/payments/request-payment/`,
         requestBody,
         {
+          timeout: 15000,
           headers: {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
@@ -295,13 +317,12 @@ export class SasaPayService {
     } catch (error) {
       if (axios.isAxiosError(error) && error.response) {
         const errorData = error.response.data as Record<string, any>;
-        this.logger.error(
-          `C2B request failed [${error.response.status}]: ${JSON.stringify(errorData)}`,
-        );
+        this.logger.error(`C2B request failed [${error.response.status}]`);
         return {
           status: false,
           detail:
             errorData?.detail || errorData?.message || 'Payment request failed',
+          requestRejected: [400, 401, 403, 422].includes(error.response.status),
         };
       }
 

@@ -54,10 +54,10 @@ export class GeminiProvider implements ILlmProvider {
     const primary =
       this.configService.get<string>('BOT_GEMINI_MODEL') ??
       this.configService.get<string>('GEMINI_MODEL') ??
-      'gemini-3.5-flash-lite';
+      'gemini-2.5-flash-lite';
     const fallbacks = (
       this.configService.get<string>('GEMINI_FALLBACK_MODELS') ??
-      'gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-3.5-flash'
+      'gemini-flash-latest,gemini-2.5-flash,gemini-flash-lite-latest'
     )
       .split(',')
       .map((name) => name.trim())
@@ -105,7 +105,8 @@ export class GeminiProvider implements ILlmProvider {
   }
 
   async generateCompletion(options: GenerateResponseOptions): Promise<string> {
-    const { systemPrompt, userPrompt, history = [], responseFormat } = options;
+    const { systemPrompt, userPrompt, history = [], responseFormat, images, pdfBase64 } =
+      options;
 
     const contents = [
       ...history.map((turn) => ({
@@ -114,7 +115,18 @@ export class GeminiProvider implements ILlmProvider {
       })),
       {
         role: 'user',
-        parts: [{ text: userPrompt }],
+        parts: [
+          { text: userPrompt },
+          ...(pdfBase64
+            ? [{ inlineData: { mimeType: 'application/pdf', data: pdfBase64 } }]
+            : []),
+          ...(images ?? []).map((image) => ({
+            inlineData: {
+              mimeType: image.mimeType,
+              data: image.base64,
+            },
+          })),
+        ],
       },
     ];
 

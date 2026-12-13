@@ -1,3 +1,4 @@
+import { DoctorWhatsappModule } from './doctor/doctor-whatsapp.module';
 import { Logger, Module, Provider } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { BotAiModule } from './ai/ai.module';
@@ -16,10 +17,9 @@ import { BrandContextService } from './context/brand-context.service';
 import { BotChatModule } from './chat/bot-chat.module';
 import { BotGatewayService } from './webhook/bot-gateway.service';
 import { BotGatewayController } from './webhook/bot-gateway.controller';
-import { BotMemberDataService } from './account/bot-member-data.service';
-import { AdminWhatsappAccessService } from './admin/admin-whatsapp-access.service';
-import { AuthModule } from '../auth/auth.module';
-import { SmsModule } from '../sms/sms.module';
+import { BotActionsModule } from './actions/bot-actions.module';
+import { FieldDataModule } from './field-data/field-data.module';
+import { VoucherModule } from '../voucher/voucher.module';
 
 const logger = new Logger('BotModule');
 
@@ -59,6 +59,7 @@ const whatsappProviderFactory: Provider = {
   imports: [
     ConfigModule,
     BotAiModule,
+    DoctorWhatsappModule,
     AssemblyAiModule,
     BookingModule,
     VoicePipelineModule,
@@ -67,8 +68,9 @@ const whatsappProviderFactory: Provider = {
     BotOnboardingModule,
     BrandContextModule,
     BotChatModule,
-    AuthModule,
-    SmsModule,
+    BotActionsModule,
+    FieldDataModule,
+    VoucherModule,
   ],
   controllers: [BotGatewayController],
   providers: [
@@ -76,15 +78,13 @@ const whatsappProviderFactory: Provider = {
     BotGatewayService,
     BotOnboardingService,
     BrandContextService,
-    BotMemberDataService,
-    AdminWhatsappAccessService,
   ],
   exports: [
     BotIdentityModule,
     BotOnboardingModule,
     BrandContextModule,
     BotGatewayService,
-    AuthModule,
+    BotActionsModule,
   ],
 })
 export class BotModule {}

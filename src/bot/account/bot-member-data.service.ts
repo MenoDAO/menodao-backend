@@ -2,6 +2,11 @@ import { Injectable, Logger } from '@nestjs/common';
 import { AppointmentStatus, Prisma } from '@prisma/client';
 import { AuthService } from '../../auth/auth.service';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  BotMembershipPaymentService,
+  isMembershipPaymentScope,
+  type MembershipPaymentScope,
+} from './bot-membership-payment.service';
 
 export type MemberDataScope =
   | 'ACCOUNT'
@@ -9,6 +14,8 @@ export type MemberDataScope =
   | 'APPOINTMENTS'
   | 'VISITS'
   | 'CLAIMS';
+
+type RequestScope = MemberDataScope | MembershipPaymentScope;
 
 interface MemberRef {
   id: string;
@@ -60,6 +67,7 @@ export class BotMemberDataService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auth: AuthService,
+    private readonly membershipPayments: BotMembershipPaymentService,
   ) {}
 
   /**
@@ -91,6 +99,7 @@ export class BotMemberDataService {
       /\bam i (paid up|up to date)\b/,
       /\bmy membership (payments?|contributions?) (history|records?|status)\b/,
       /\bmy payment (status|records?)\b/,
+      /\b(?:did|has) my (?:m-?pesa )?payment (?:go|gone) through\b/,
     ];
     if (payments.some((pattern) => pattern.test(text))) return 'PAYMENTS';
 
@@ -121,18 +130,9 @@ export class BotMemberDataService {
     ];
     if (claims.some((pattern) => pattern.test(text))) return 'CLAIMS';
 
-    const account = [
-      /\baccount info\b/,
-      /\bmy account\b/,
-      /\bmy profile\b/,
-      /\bmy subscription\b/,
-      /\bmy plan\b/,
-      /\bmembership details\b/,
-      /\bcheck my (account|subscription|plan|membership|details|info)\b/,
-      /\baccount status\b/,
-      /\bam i (a )?(member|registered|active)\b/,
-    ];
-    if (account.some((pattern) => pattern.test(text))) return 'ACCOUNT';
+    if (/^(?:please\s+)?(?:show me |give me |send me )?(?:my |the )?(?:menodao )?account summary[.!?]?$/i.test(text.trim())) {
+      return 'ACCOUNT';
+    }
 
     return null;
   }
@@ -148,13 +148,36 @@ export class BotMemberDataService {
     return count > 0;
   }
 
+  async pendingPaymentVerificationReply(memberId: string, message: string): Promise<string | null> {
+    const waitingForCode = /\b(?:sms|otp|verification code|(?:no|the|my) code)\b/i.test(message) &&
+      /\b(?:no|not|never|haven['’]t|hasn['’]t|didn['’]t|missing|waiting|still|resend|arriv\w*|receiv\w*)\b/i.test(message);
+    if (
+      !waitingForCode &&
+      !this.membershipPayments.isPlanFollowUp(message) &&
+      !/^confirm m-?pesa\b/i.test(message.trim())
+    ) return null;
+
+    const session = await this.prisma.botDataAccessSession.findFirst({
+      where: {
+        memberId,
+        status: 'PENDING',
+        expiresAt: { gt: new Date() },
+        scope: { startsWith: 'MEMBERSHIP_' },
+      },
+      select: { id: true },
+    });
+    if (!session) return null;
+
+    return 'I’m still waiting for the 6-digit SMS code sent to your registered number. Reply with it when it arrives.\n\nNo M-Pesa prompt has been sent for this request.';
+  }
+
   /**
    * Entry point for a detected sensitive request. Answers from an existing
    * verified window, reuses a live OTP challenge, or sends a fresh one.
    */
   async handleRequest(
     member: MemberRef,
-    scope: MemberDataScope,
+    scope: RequestScope,
   ): Promise<string> {
     const verified = await this.prisma.botDataAccessSession.findFirst({
       where: {
@@ -166,7 +189,7 @@ export class BotMemberDataService {
     });
     if (verified) {
       await this.logAccess(member.id, scope, 'GRANTED');
-      return this.buildReply(member.id, scope);
+      return this.buildVerifiedReply(member, scope, verified.id);
     }
 
     const pending = await this.prisma.botDataAccessSession.findFirst({
@@ -201,7 +224,7 @@ export class BotMemberDataService {
       await this.logAccess(member.id, scope, 'RATE_LIMITED');
       return (
         'For your security, I cannot send another verification code right now. ' +
-        'Please try again in about an hour, or open the app to view your records.'
+        'Please try again here in about an hour.'
       );
     }
 
@@ -285,7 +308,7 @@ export class BotMemberDataService {
         );
         return {
           reply:
-            'Too many incorrect codes. For your security this request is locked. Please start again in about an hour or open the app.',
+            'Too many incorrect codes. For your security this request is locked. Please start again here in about an hour.',
           verified: false,
         };
       }
@@ -305,12 +328,24 @@ export class BotMemberDataService {
     });
     await this.logAccess(member.id, session.scope, 'GRANTED');
     return {
-      reply: await this.buildReply(member.id, session.scope as MemberDataScope),
+      reply: await this.buildVerifiedReply(member, session.scope as RequestScope, session.id),
       verified: true,
     };
   }
 
-  private verificationPrompt(scope: MemberDataScope): string {
+  private buildVerifiedReply(member: MemberRef, scope: RequestScope, sessionId: string) {
+    return isMembershipPaymentScope(scope)
+      ? this.membershipPayments.offer(member.id, scope, sessionId, member.phoneNumber)
+      : this.buildReply(member.id, scope);
+  }
+
+  private verificationPrompt(scope: RequestScope): string {
+    if (scope === 'MEMBERSHIP_STATUS') {
+      return 'I sent a 6-digit SMS code to your registered number. Reply with the code so I can show your plan.';
+    }
+    if (isMembershipPaymentScope(scope)) {
+      return 'I sent a 6-digit verification code by SMS to the number on your account. Reply with that code to see your membership payment quote. Never share your M-Pesa PIN here.';
+    }
     const what: Record<MemberDataScope, string> = {
       ACCOUNT: 'account details',
       PAYMENTS: 'payment history',
@@ -391,9 +426,9 @@ export class BotMemberDataService {
 
     const lines = recent.map(
       (item) =>
-        `• ${this.monthLabel(item.month)} — ${this.money(item.amount)} — ${this.titleCase(
+        `• ${this.monthLabel(item.month)}: ${this.money(item.amount)}, ${this.titleCase(
           item.status.replace(/_/g, ' ').toLowerCase(),
-        )}`,
+        )}.`,
     );
 
     if (completed.length === 0) {
@@ -485,9 +520,9 @@ export class BotMemberDataService {
   }): string {
     const frequency =
       subscription.paymentFrequency === 'ANNUAL' ? 'year' : 'month';
-    return `Membership: ${this.titleCase(subscription.tier)} — ${
+    return `Membership: ${this.titleCase(subscription.tier)}, ${
       subscription.isActive ? 'Active' : 'Not active'
-    } · ${this.money(subscription.monthlyAmount)} per ${frequency}.`;
+    }, ${this.money(subscription.monthlyAmount)} per ${frequency}.`;
   }
 
   private async buildAppointmentsReply(memberId: string): Promise<string> {
@@ -522,7 +557,7 @@ export class BotMemberDataService {
       lines.push('Upcoming:');
       for (const item of upcoming) {
         lines.push(
-          `• ${this.dateTimeLabel(item.scheduledAt)} — ${item.clinic?.name ?? 'MenoDAO clinic'} (${this.appointmentStatus(item.status)})`,
+          `• ${this.dateTimeLabel(item.scheduledAt)}, ${item.clinic?.name ?? 'MenoDAO clinic'} (${this.appointmentStatus(item.status)})`,
         );
       }
     }
@@ -531,7 +566,7 @@ export class BotMemberDataService {
       lines.push('Recent:');
       for (const item of past.slice(0, 4)) {
         lines.push(
-          `• ${this.dateTimeLabel(item.scheduledAt)} — ${item.clinic?.name ?? 'MenoDAO clinic'} (${this.appointmentStatus(item.status)})`,
+          `• ${this.dateTimeLabel(item.scheduledAt)}, ${item.clinic?.name ?? 'MenoDAO clinic'} (${this.appointmentStatus(item.status)})`,
         );
       }
     }
@@ -566,11 +601,10 @@ export class BotMemberDataService {
         .map((item) => item.procedure?.name)
         .filter((name): name is string => Boolean(name))
         .join(', ');
-      const cost =
-        visit.totalCost > 0 ? ` — ${this.money(visit.totalCost)}` : '';
-      return `• ${this.dateLabel(visit.checkedInAt)} — ${clinic}${
-        procedures ? ` — ${procedures}` : ''
-      }${cost}`;
+      const parts = [this.dateLabel(visit.checkedInAt), clinic];
+      if (procedures) parts.push(procedures);
+      if (visit.totalCost > 0) parts.push(this.money(visit.totalCost));
+      return `• ${parts.join(', ')}.`;
     });
 
     return [
@@ -600,11 +634,11 @@ export class BotMemberDataService {
 
     const lines = claims.map(
       (claim) =>
-        `• ${this.dateLabel(claim.createdAt)} — ${this.titleCase(
+        `• ${this.dateLabel(claim.createdAt)}, ${this.titleCase(
           claim.claimType.replace(/_/g, ' ').toLowerCase(),
-        )} — ${this.money(claim.amount)} — ${this.titleCase(
+        )}, ${this.money(claim.amount)}, ${this.titleCase(
           claim.status.toLowerCase(),
-        )}`,
+        )}.`,
     );
     return ['Here are your claims:', '', ...lines].join('\n');
   }
@@ -620,7 +654,7 @@ export class BotMemberDataService {
             fullName: true,
             createdAt: true,
             subscription: {
-              select: { tier: true, isActive: true, monthlyAmount: true },
+              select: { tier: true, isActive: true, monthlyAmount: true, paymentFrequency: true },
             },
           },
         }),
@@ -646,9 +680,9 @@ export class BotMemberDataService {
       ? `...${member.phoneNumber.slice(-4)}`
       : 'not set';
     const tier = member.subscription
-      ? `${this.titleCase(member.subscription.tier)} — ${
+      ? `${this.titleCase(member.subscription.tier)}, ${
           member.subscription.isActive ? 'Active' : 'Not active'
-        }`
+        }, ${member.subscription.paymentFrequency === 'ANNUAL' ? 'annual' : 'monthly'}`
       : 'No membership on record';
     return [
       'Here is your MenoDAO account summary:',

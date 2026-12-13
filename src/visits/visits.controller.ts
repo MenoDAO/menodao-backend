@@ -1,3 +1,4 @@
+import { DoctorWhatsappService } from '../bot/doctor/doctor-whatsapp.service';
 import {
   Controller,
   Get,
@@ -31,7 +32,22 @@ interface RequestWithStaff extends ExpressRequest {
 @UseGuards(StaffAuthGuard, StaffJwtCaptchaGuard)
 @ApiBearerAuth()
 export class VisitsController {
-  constructor(private visitsService: VisitsService) {}
+  constructor(
+    private visitsService: VisitsService,
+    private doctorWhatsapp: DoctorWhatsappService,
+  ) {}
+
+  @Get('doctor-pairing')
+  @ApiOperation({ summary: 'Check whether the staff account is enrolled in doctor WhatsApp beta' })
+  getDoctorPairingStatus(@Request() req: RequestWithStaff) {
+    return this.doctorWhatsapp.pairingStatus(req.staff.id);
+  }
+
+  @Post('doctor-pairing')
+  @ApiOperation({ summary: 'Create a one-time WhatsApp pairing command for the enrolled clinician' })
+  createDoctorPairing(@Request() req: RequestWithStaff) {
+    return this.doctorWhatsapp.createPairingCode(req.staff.id);
+  }
 
   @Post('search')
   @ApiOperation({ summary: 'Search member by phone number' })
