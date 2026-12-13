@@ -192,7 +192,10 @@ export class BotChatService {
 
     const row = providerId
       ? await this.prisma.botWhatsappInstance.findFirst({
-          where: { provider: 'flaresend', providerId },
+          where: {
+            provider: providerId.startsWith('openwa:') ? 'openwa' : 'flaresend',
+            providerId,
+          },
           select: { id: true },
         })
       : await this.prisma.botWhatsappInstance.findFirst({

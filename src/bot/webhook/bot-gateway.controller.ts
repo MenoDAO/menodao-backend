@@ -2,16 +2,22 @@
 import {
   Body,
   Controller,
+  Headers,
   HttpCode,
   HttpStatus,
   Logger,
+  NotFoundException,
   Param,
   Post,
+  Req,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiExcludeEndpoint, ApiTags } from '@nestjs/swagger';
 import { timingSafeEqual } from 'crypto';
+import type { Request } from 'express';
+import { OpenWaInboundService } from './openwa-inbound.service';
+import { type OpenWaEvent, verifyOpenWaSignature } from './openwa-webhook';
 import { BotGatewayService } from './bot-gateway.service';
 
 function secretsMatch(provided: string, expected: string): boolean {
@@ -22,7 +28,7 @@ function secretsMatch(provided: string, expected: string): boolean {
 }
 
 /**
- * Alternate-gateway webhook (FlareSend / Waboxapp).
+ * Alternate-gateway webhooks (FlareSend / Waboxapp / OpenWA).
  * Meta Cloud API stays on /whatsapp/webhook (signature-guarded).
  *
  * FlareSend does not sign its webhooks and sends no secret header: the only
@@ -44,7 +50,34 @@ export class BotGatewayController {
   constructor(
     private readonly configService: ConfigService,
     private readonly gateway: BotGatewayService,
+    private readonly openWaInbound: OpenWaInboundService,
   ) {}
+
+  /**
+   * OpenWA gateway events for every registered clinic session.
+   * Signed with HMAC-SHA256 over the raw body (X-OpenWA-Signature); disabled
+   * (404) until OPENWA_WEBHOOK_SECRET is configured.
+   */
+  @Post('openwa')
+  @HttpCode(HttpStatus.OK)
+  @ApiExcludeEndpoint()
+  async handleOpenWaEvent(
+    @Req() request: Request & { rawBody?: Buffer },
+    @Headers('x-openwa-signature') signature: string | undefined,
+    @Body() payload: OpenWaEvent,
+  ): Promise<{ status: string }> {
+    const secret = this.configService.get<string>('OPENWA_WEBHOOK_SECRET');
+    if (!secret) throw new NotFoundException();
+    if (
+      !request.rawBody ||
+      !signature ||
+      !verifyOpenWaSignature(request.rawBody, signature, secret)
+    ) {
+      this.logger.warn('Rejecting OpenWA webhook: bad or missing signature.');
+      throw new UnauthorizedException('Invalid OpenWA webhook signature');
+    }
+    return { status: await this.openWaInbound.handle(payload) };
+  }
 
   @Post('flaresend/:token')
   @HttpCode(HttpStatus.OK)

@@ -89,22 +89,29 @@ export class DoctorWhatsappService {
     const pilot = this.pilot();
     if (!pilot || pilot.phone !== sender || pilot.instance !== instance)
       return null;
-    const [staff, active] = await Promise.all([
-      this.clinician(pilot.id),
-      this.db.botWhatsappInstance.findFirst({
-        where: {
-          provider: 'flaresend',
-          providerId: pilot.instance,
-          isActive: true,
-        },
-        select: { id: true },
-      }),
-    ]);
+    // The pilot names one exact instance. Its provider follows from the id, and
+    // no other session or active instance is accepted in its place.
+    const isOpenWa = pilot.instance.startsWith('openwa:');
     if (
-      !active ||
+      !isOpenWa &&
       (this.config.get('BOT_WHATSAPP_PROVIDER') ?? 'flaresend') !== 'flaresend'
     )
       return null;
+    const [staff, registered] = await Promise.all([
+      this.clinician(pilot.id),
+      this.db.botWhatsappInstance.findFirst({
+        where: isOpenWa
+          ? // OpenWA sessions each reply from themselves; registration is the gate.
+            { provider: 'openwa', providerId: pilot.instance }
+          : {
+              provider: 'flaresend',
+              providerId: pilot.instance,
+              isActive: true,
+            },
+        select: { id: true },
+      }),
+    ]);
+    if (!registered) return null;
     return staff?.clinicId
       ? { staffId: pilot.id, clinicId: staff.clinicId }
       : null;
@@ -330,7 +337,9 @@ export class DoctorWhatsappService {
       where: { staffId: actor.staffId },
     });
     if (!session?.activeUntil || session.activeUntil <= new Date())
-      return session?.visitId ? 'Start a verified doctor session before sending clinical notes.' : null;
+      return session?.visitId
+        ? 'Start a verified doctor session before sending clinical notes.'
+        : null;
     if (!session.visitId)
       return 'Select an assigned case before sending a voice note.';
     if (session.draft) return 'Save or discard your open draft first.';

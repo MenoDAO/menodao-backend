@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import {
   BadGatewayException,
   ConflictException,
@@ -87,7 +88,11 @@ describe('AdminWhatsappService', () => {
       raw: {},
     });
     store.upsertFromProvider.mockResolvedValue({ id: 'row-1' });
-    store.get.mockResolvedValue({ id: 'row-1', providerId: 'prov-1' });
+    store.get.mockResolvedValue({
+      id: 'row-1',
+      provider: 'flaresend',
+      providerId: 'prov-1',
+    });
 
     await service.create({ label: 'main line' });
 
@@ -100,7 +105,11 @@ describe('AdminWhatsappService', () => {
 
   it('relinks to a new number: reset, reconnect, then pairing code', async () => {
     const { service, client, store } = build();
-    store.get.mockResolvedValue({ id: 'row-1', providerId: 'prov-1' });
+    store.get.mockResolvedValue({
+      id: 'row-1',
+      provider: 'flaresend',
+      providerId: 'prov-1',
+    });
     client.requestPairingCode.mockResolvedValue({ code: 'ABC123XY', raw: {} });
     store.updateStatus.mockResolvedValue({
       id: 'row-1',
@@ -127,6 +136,7 @@ describe('AdminWhatsappService', () => {
     const { service, store } = build();
     store.get.mockResolvedValue({
       id: 'row-1',
+      provider: 'flaresend',
       providerId: 'prov-1',
       apiKeyCipher: null,
     });
@@ -139,7 +149,12 @@ describe('AdminWhatsappService', () => {
   it('surfaces the webhook URL the operator must paste into FlareSend', async () => {
     const { service, client, store } = build();
     store.list.mockResolvedValue([
-      { id: 'row-1', isActive: true, providerId: 'prov-1' },
+      {
+        id: 'row-1',
+        isActive: true,
+        provider: 'flaresend',
+        providerId: 'prov-1',
+      },
     ]);
     client.getSubscription.mockResolvedValue({
       plan: { name: 'Basic', maxInstances: 2, maxApiCalls: 5000 },
@@ -179,7 +194,11 @@ describe('AdminWhatsappService', () => {
 
   it('deletes locally even when the provider delete fails', async () => {
     const { service, client, store } = build();
-    store.get.mockResolvedValue({ id: 'row-1', providerId: 'prov-1' });
+    store.get.mockResolvedValue({
+      id: 'row-1',
+      provider: 'flaresend',
+      providerId: 'prov-1',
+    });
     client.deleteInstance.mockRejectedValue(new Error('404'));
 
     await service.remove('row-1');
@@ -188,7 +207,11 @@ describe('AdminWhatsappService', () => {
 
   it('turns a dead provider session into an actionable error, not a 500', async () => {
     const { service, client, store } = build();
-    store.get.mockResolvedValue({ id: 'row-1', providerId: 'prov-1' });
+    store.get.mockResolvedValue({
+      id: 'row-1',
+      provider: 'flaresend',
+      providerId: 'prov-1',
+    });
     client.requestPairingCode.mockRejectedValue(
       providerError(401, { error: 'Unauthorized' }),
     );
@@ -200,7 +223,11 @@ describe('AdminWhatsappService', () => {
 
   it('explains that the instance disappeared upstream', async () => {
     const { service, client, store } = build();
-    store.get.mockResolvedValue({ id: 'row-1', providerId: 'prov-1' });
+    store.get.mockResolvedValue({
+      id: 'row-1',
+      provider: 'flaresend',
+      providerId: 'prov-1',
+    });
     client.requestPairingCode.mockRejectedValue(
       providerError(404, { error: 'Instance not found' }),
     );
@@ -212,7 +239,11 @@ describe('AdminWhatsappService', () => {
 
   it('passes our own validation errors through untouched', async () => {
     const { service, client, store } = build();
-    store.get.mockResolvedValue({ id: 'row-1', providerId: 'prov-1' });
+    store.get.mockResolvedValue({
+      id: 'row-1',
+      provider: 'flaresend',
+      providerId: 'prov-1',
+    });
 
     await expect(service.pairingCode('row-1', '')).rejects.toBeInstanceOf(
       Error,
@@ -222,7 +253,11 @@ describe('AdminWhatsappService', () => {
 
   it('turns a provider timeout into a retry-later message', async () => {
     const { service, client, store } = build();
-    store.get.mockResolvedValue({ id: 'row-1', providerId: 'prov-1' });
+    store.get.mockResolvedValue({
+      id: 'row-1',
+      provider: 'flaresend',
+      providerId: 'prov-1',
+    });
     const timeout = new Error('timeout of 45000ms exceeded') as Error & {
       isAxiosError: boolean;
       code: string;
@@ -241,6 +276,7 @@ describe('AdminWhatsappService', () => {
     store.list.mockResolvedValue([
       {
         id: 'row-1',
+        provider: 'flaresend',
         providerId: 'prov-1',
         status: 'INITIALIZING',
         isActive: true,
@@ -256,6 +292,7 @@ describe('AdminWhatsappService', () => {
     });
     store.updateStatus.mockResolvedValue({
       id: 'row-1',
+      provider: 'flaresend',
       providerId: 'prov-1',
       status: 'CONNECTED',
       isActive: true,
@@ -279,6 +316,7 @@ describe('AdminWhatsappService', () => {
     store.list.mockResolvedValue([
       {
         id: 'row-1',
+        provider: 'flaresend',
         providerId: 'prov-1',
         status: 'CONNECTED',
         isActive: true,
@@ -297,6 +335,7 @@ describe('AdminWhatsappService', () => {
     store.list.mockResolvedValue([
       {
         id: 'row-1',
+        provider: 'flaresend',
         providerId: 'prov-1',
         status: 'AWAITING_SCAN',
         isActive: true,
@@ -310,5 +349,30 @@ describe('AdminWhatsappService', () => {
 
     expect(store.updateStatus).not.toHaveBeenCalled();
     expect(overview.instances[0].status).toBe('AWAITING_SCAN');
+  });
+
+  it('refuses to act on an OpenWA session row and never calls FlareSend', async () => {
+    const { service, store, client } = build();
+    store.get.mockResolvedValue({
+      id: 'row-9',
+      provider: 'openwa',
+      providerId: 'openwa:s1',
+    });
+    await expect(service.remove('row-9')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(
+      service.relink('row-9', '254713278107'),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(client.deleteInstance).not.toHaveBeenCalled();
+    expect(client.resetInstanceSession).not.toHaveBeenCalled();
+    expect(store.remove).not.toHaveBeenCalled();
+  });
+
+  it('lists only FlareSend rows against the FlareSend plan', async () => {
+    const { service, store, client } = build();
+    client.getSubscription.mockResolvedValue(null);
+    await service.overview();
+    expect(store.list).toHaveBeenCalledWith('flaresend');
   });
 });

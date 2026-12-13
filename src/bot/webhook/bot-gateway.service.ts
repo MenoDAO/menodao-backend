@@ -1,4 +1,5 @@
 import { Optional } from '@nestjs/common';
+import { currentOpenWaSession } from '../whatsapp-clients/openwa-context';
 import { DoctorWhatsappService } from '../doctor/doctor-whatsapp.service';
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return -- provider payloads are untyped JSON */
 import { createHash } from 'crypto';
@@ -119,7 +120,7 @@ export class BotGatewayService {
       payload.event === 'message_received' ||
       (payload.data && payload.data.from)
     ) {
-      await this.processFlaresendWebhook(payload as FlaresendWebhookPayload);
+      await this.processGatewayMessage(payload as FlaresendWebhookPayload);
       return;
     }
     if (payload.object === 'whatsapp_business_account') {
@@ -193,8 +194,10 @@ export class BotGatewayService {
     }
   }
 
-  private async processFlaresendWebhook(
+  async processGatewayMessage(
     payload: FlaresendWebhookPayload,
+    downloadMedia: FlaresendApiClient['downloadMediaDescriptor'] = (...args) =>
+      this.flaresendClient.downloadMediaDescriptor(...args),
   ): Promise<void> {
     if (payload.event && payload.event !== 'message_received') return;
     const data = payload.data;
@@ -246,13 +249,13 @@ export class BotGatewayService {
         const doctor = await this.doctorWhatsapp?.matchSender(whatsappId, payload.instanceId);
         if (doctor && this.doctorWhatsapp) {
           const reply = await this.doctorWhatsapp.handleVoice(doctor, async () => {
-            const media = await this.flaresendClient.downloadMediaDescriptor(
+            const media = await downloadMedia(
               audioMedia.descriptor, data.id, audioMedia.mimeType,
             );
             return media?.buffer ?? null;
           });
           if (reply) {
-            await this.flaresendClient.sendTextMessage(whatsappId, reply, payload.instanceId);
+            await this.sendDoctorReply(whatsappId, reply, payload.instanceId);
             return;
           }
         }
@@ -279,7 +282,7 @@ export class BotGatewayService {
           });
         }
 
-        const audioSource = await this.flaresendClient.downloadMediaDescriptor(
+        const audioSource = await downloadMedia(
           audioMedia.descriptor,
           data.id,
           audioMedia.mimeType,
@@ -349,6 +352,7 @@ export class BotGatewayService {
           phoneHint,
           contactName,
           fieldMedia,
+          downloadMedia,
         });
         return;
       }
@@ -375,8 +379,9 @@ export class BotGatewayService {
     phoneHint?: string;
     contactName?: string;
     fieldMedia: FlaresendMedia;
+    downloadMedia: FlaresendApiClient['downloadMediaDescriptor'];
   }): Promise<void> {
-    const { payload, data, whatsappId, phoneHint, contactName, fieldMedia } = params;
+    const { payload, data, whatsappId, phoneHint, contactName, fieldMedia, downloadMedia } = params;
     const member = await this.identity.resolveMember({
       phoneDigitsFallback: this.isLid(whatsappId)
         ? (phoneHint ?? undefined)
@@ -398,7 +403,7 @@ export class BotGatewayService {
       });
     }
 
-    const media = await this.flaresendClient.downloadMediaDescriptor(
+    const media = await downloadMedia(
       fieldMedia.descriptor,
       data.id,
       fieldMedia.mimeType,
@@ -543,7 +548,7 @@ export class BotGatewayService {
     if (doctor && this.doctorWhatsapp) {
       const reply = await this.doctorWhatsapp.handleText(doctor, messageText);
       if (reply) {
-        await this.flaresendClient.sendTextMessage(senderId, reply, instanceProviderId);
+        await this.sendDoctorReply(senderId, reply, instanceProviderId);
         return;
       }
     } else if (/^doctor pair\b/i.test(messageText.trim())) {
@@ -909,6 +914,15 @@ export class BotGatewayService {
       }
       return false;
     }
+  }
+
+  private async sendDoctorReply(phone: string, text: string, instanceId?: string) {
+    // A doctor on an OpenWA session is answered from that same session.
+    if (currentOpenWaSession()) {
+      await this.whatsappClient.sendTextMessage(phone, text);
+      return;
+    }
+    await this.flaresendClient.sendTextMessage(phone, text, instanceId);
   }
 
   private async sendTextSafely(

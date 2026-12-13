@@ -95,3 +95,73 @@ it('leaves ordinary voice messages alone outside doctor mode', async () => {
   await expect(service.handleVoice(actor, download)).resolves.toBeNull();
   expect(download).not.toHaveBeenCalled();
 });
+
+describe('matchSender provider authorization', () => {
+  function pilotSetup(instance: string, provider = 'flaresend') {
+    const db = {
+      staffUser: {
+        findFirst: jest.fn().mockResolvedValue({ clinicId: 'clinic' }),
+      },
+      botWhatsappInstance: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'row' }),
+      },
+    };
+    const values: Record<string, string> = {
+      BOT_DOCTOR_PILOT_STAFF_ID: 'staff',
+      BOT_DOCTOR_PILOT_PHONE: '254712345678',
+      BOT_DOCTOR_PILOT_INSTANCE: instance,
+      BOT_WHATSAPP_PROVIDER: provider,
+    };
+    const config = { get: (key: string) => values[key] };
+    return {
+      db,
+      service: new DoctorWhatsappService(
+        db as never,
+        config as never,
+        {} as never,
+      ),
+    };
+  }
+
+  it('accepts the exact registered OpenWA session named by the pilot', async () => {
+    const { db, service } = pilotSetup('openwa:s1');
+    await expect(
+      service.matchSender('254712345678', 'openwa:s1'),
+    ).resolves.toEqual({ staffId: 'staff', clinicId: 'clinic' });
+    expect(db.botWhatsappInstance.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { provider: 'openwa', providerId: 'openwa:s1' },
+      }),
+    );
+  });
+
+  it('refuses any other OpenWA session, even a registered one', async () => {
+    const { db, service } = pilotSetup('openwa:s1');
+    await expect(
+      service.matchSender('254712345678', 'openwa:s2'),
+    ).resolves.toBeNull();
+    expect(db.botWhatsappInstance.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('refuses the pilot session when it is not registered', async () => {
+    const { db, service } = pilotSetup('openwa:s1');
+    db.botWhatsappInstance.findFirst.mockResolvedValue(null);
+    await expect(
+      service.matchSender('254712345678', 'openwa:s1'),
+    ).resolves.toBeNull();
+  });
+
+  it('keeps FlareSend pilots on the active FlareSend instance only', async () => {
+    const { db, service } = pilotSetup('fs-1');
+    await service.matchSender('254712345678', 'fs-1');
+    expect(db.botWhatsappInstance.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { provider: 'flaresend', providerId: 'fs-1', isActive: true },
+      }),
+    );
+    const waboxapp = pilotSetup('fs-1', 'waboxapp');
+    await expect(
+      waboxapp.service.matchSender('254712345678', 'fs-1'),
+    ).resolves.toBeNull();
+  });
+});
