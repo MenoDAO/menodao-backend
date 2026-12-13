@@ -69,7 +69,7 @@ export class AdminWhatsappService {
 
   async overview(): Promise<WhatsappInstanceOverview> {
     const [stored, subscription] = await Promise.all([
-      this.store.list(),
+      this.store.list('flaresend'),
       this.client.getSubscription(),
     ]);
     const rows = await this.refreshStaleRows(stored);
@@ -112,7 +112,7 @@ export class AdminWhatsappService {
   }
 
   async detail(id: string) {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     let live: { status?: string; phoneNumber?: string | null } | null = null;
     try {
       live = await this.client.getInstanceStatus(row.providerId);
@@ -139,7 +139,7 @@ export class AdminWhatsappService {
     phoneNumber?: string;
   }): Promise<BotInstanceView> {
     const [rows, subscription] = await Promise.all([
-      this.store.list(),
+      this.store.list('flaresend'),
       this.client.getSubscription(),
     ]);
     const maxInstances = subscription?.plan?.maxInstances;
@@ -181,7 +181,7 @@ export class AdminWhatsappService {
   }
 
   async refreshStatus(id: string): Promise<BotInstanceView> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     const status = await this.callProvider('reading the instance status', () =>
       this.client.getInstanceStatus(row.providerId),
     );
@@ -194,7 +194,7 @@ export class AdminWhatsappService {
   }
 
   async reconnect(id: string): Promise<BotInstanceView> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     await this.callProvider('reconnecting the instance', () =>
       this.client.reconnectInstance(row.providerId),
     );
@@ -216,7 +216,7 @@ export class AdminWhatsappService {
     phoneNumber: string;
     next: string;
   }> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     const digits = phoneNumber.replace(/[^\d]/g, '');
     if (digits.length < 8) {
       throw new BadRequestException(
@@ -253,7 +253,7 @@ export class AdminWhatsappService {
     id: string,
     phoneNumber?: string,
   ): Promise<{ pairingCode: string | null; status: string }> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     const digits = (phoneNumber ?? row.phoneNumber ?? '').replace(/[^\d]/g, '');
     if (!digits) {
       throw new BadRequestException(
@@ -267,7 +267,7 @@ export class AdminWhatsappService {
   }
 
   async qr(id: string): Promise<{ qr: string | null; status: string | null }> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     const result = await this.callProvider('reading the instance QR', () =>
       this.client.getInstanceQr(row.providerId),
     );
@@ -286,7 +286,7 @@ export class AdminWhatsappService {
   }
 
   async activate(id: string): Promise<BotInstanceView> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     if (!row.apiKeyCipher) {
       throw new ConflictException(
         'This instance has no stored key. Store it with ' +
@@ -300,7 +300,7 @@ export class AdminWhatsappService {
   }
 
   async remove(id: string): Promise<void> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     try {
       await this.client.deleteInstance(row.providerId);
     } catch (error) {
@@ -315,7 +315,7 @@ export class AdminWhatsappService {
   }
 
   async setLabel(id: string, label: string | null): Promise<BotInstanceView> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     const updated = await this.store.setLabel(row.id, label);
     return this.store.toView(updated);
   }
@@ -324,7 +324,7 @@ export class AdminWhatsappService {
     id: string,
     webhookUrl: string | null,
   ): Promise<BotInstanceView> {
-    const row = await this.store.get(id);
+    const row = await this.flaresendRow(id);
     const updated = await this.store.setWebhookUrl(row.id, webhookUrl);
     return this.store.toView(updated);
   }
@@ -355,6 +355,21 @@ export class AdminWhatsappService {
    * this the badge stays on "Starting up" until someone presses Sync. Failures
    * leave the stored value alone rather than blanking the dashboard.
    */
+  /**
+   * Every action here goes to FlareSend. OpenWA sessions are managed from
+   * /admin/whatsapp/openwa, so their rows are refused instead of being sent to
+   * the wrong provider (and possibly deleted there).
+   */
+  private async flaresendRow(id: string): Promise<BotWhatsappInstance> {
+    const row = await this.store.get(id);
+    if (row.provider !== 'flaresend') {
+      throw new BadRequestException(
+        `Instance ${id} is a ${row.provider} session; manage it from /admin/whatsapp/openwa.`,
+      );
+    }
+    return row;
+  }
+
   private async refreshStaleRows(
     rows: BotWhatsappInstance[],
   ): Promise<BotWhatsappInstance[]> {

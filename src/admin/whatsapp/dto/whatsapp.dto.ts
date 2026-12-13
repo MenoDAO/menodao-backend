@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsOptional,
   IsString,
+  IsUUID,
   Matches,
   MaxLength,
   MinLength,
@@ -26,6 +27,23 @@ export class CreateWhatsappInstanceDto {
     message: 'phoneNumber must be international digits, e.g. 254713278107',
   })
   phoneNumber?: string;
+}
+
+export class CreateClinicNumberDto {
+  @ApiPropertyOptional({
+    description:
+      'Clinic that owns the number. A clinic has at most one number; asking ' +
+      'again restarts linking for the existing one.',
+  })
+  @IsOptional()
+  @IsUUID()
+  clinicId?: string;
+
+  @ApiPropertyOptional({ example: 'Smile Dental, Kilimani' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  label?: string;
 }
 
 export class RelinkWhatsappInstanceDto {

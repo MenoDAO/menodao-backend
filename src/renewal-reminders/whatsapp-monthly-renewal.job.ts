@@ -1,9 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { DateTime } from 'luxon';
-import { FlaresendApiClient } from '../bot/whatsapp-clients/flaresend-api.client';
+import { PATIENT_WHATSAPP_CLIENT } from '../bot/whatsapp-clients/routing-whatsapp.client';
+import type { IWhatsappClient } from '../bot/whatsapp-clients/whatsapp-provider.interface';
 import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
@@ -12,7 +13,8 @@ export class WhatsappMonthlyRenewalJob {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly whatsapp: FlaresendApiClient,
+    @Inject(PATIENT_WHATSAPP_CLIENT)
+    private readonly whatsapp: IWhatsappClient,
     private readonly config: ConfigService,
   ) {}
 

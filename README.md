@@ -321,3 +321,41 @@ needing real tFIL or a Pinata account.
 - Email: said@menodao.org
 
 
+
+### OpenWA clinic numbers
+
+Each clinic links its own WhatsApp number as an OpenWA session on a gateway
+shard (EC2, private network only; see `menodao-infra/openwa/README.md`). The
+backend talks to every session through one API key and receives all of them on
+one signed webhook, `POST /bot/webhook/openwa`.
+
+- **Routing.** A reply to an OpenWA message leaves from the session it arrived
+  on. Proactive notices (OTP, payment receipts, renewals) use the session of the
+  contact's latest conversation; contacts with none keep the configured
+  provider (`BOT_WHATSAPP_PROVIDER`, FlareSend by default).
+- **Registration is the gate.** Events for a session without a
+  `BotWhatsappInstance` row (`provider=openwa`, `providerId=openwa:<sessionId>`)
+  are dropped. Rows are created through the admin API, never by hand.
+- **Onboarding a clinic** (SUPER_ADMIN): `POST /admin/whatsapp/openwa/sessions`
+  with `{ "label": "Clinic name" }` picks the least-loaded shard, registers the
+  webhook and starts the session. Then `GET .../sessions/:id/qr` (scan from
+  WhatsApp > Linked devices) or `POST .../sessions/:id/pairing-code` with the
+  clinic's number. `GET .../sessions/:id` shows live status; `POST
+  .../sessions/:id/start` re-registers a missing webhook and restarts it.
+  `GET /admin/whatsapp/openwa/shards` shows load per shard.
+- **No delete endpoint.** Removing a session unlinks the clinic's device; do it
+  on the gateway by hand (runbook in the infra repo).
+- **Duplicates.** A redelivered message whose provider id is already archived
+  is skipped, which survives restarts; concurrent retries hit the in-memory
+  guard.
+- **Doctor pilot.** `BOT_DOCTOR_PILOT_INSTANCE=openwa:<sessionId>` names one
+  exact registered session; no other session is accepted.
+- **Limits.** Linked-device sessions can be logged out from the phone. Status
+  changes arrive as `session.status` events and show up as CONNECTED /
+  AWAITING_SCAN / DISCONNECTED / RESTRICTED / FAILED on the instance row. The
+  gateway has no native buttons or lists on Baileys: use numbered replies. Read
+  receipts are not sent, so clinic staff still see unread chats on the phone.
+
+Rollback: unset `OPENWA_WEBHOOK_SECRET` (the endpoint returns 404) and
+`OPENWA_API_KEY` (no send is routed to OpenWA), then restart. Clinic sessions
+stop reaching the bot; FlareSend conversations are unaffected throughout.

@@ -65,6 +65,17 @@ async function bootstrap() {
     });
   });
 
+  // OpenWA signs the exact request bytes (X-OpenWA-Signature); keep them.
+  app.use(
+    '/bot/webhook/openwa',
+    express.json({
+      limit: '2mb',
+      verify: (req: express.Request & { rawBody?: Buffer }, _res, body) => {
+        req.rawBody = body;
+      },
+    }),
+  );
+
   await app.listen(port);
   console.log(`🚀 MenoDAO API running on http://localhost:${port}`);
   console.log(`📚 API Docs available at http://localhost:${port}/api/docs`);
