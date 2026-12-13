@@ -78,3 +78,20 @@ it.each(
   expect(create).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
 });
+
+it('checks volunteer license and location together', async () => {
+  await expect(
+    service.create('form-volunteer-intake', {
+      fullName: 'Jane Doe',
+      cadre: 'dentist',
+      license: 'AbcDeFghIjKlMnoP',
+      location: 'AbcDefGhiJklMnoP',
+      availability: 'weekdays',
+      email: 'test@example.org',
+      whatsapp: '0700000000',
+      dpa: 'on',
+    }),
+  ).rejects.toThrow('Please check');
+  expect(create).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});

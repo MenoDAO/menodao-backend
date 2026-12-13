@@ -153,7 +153,7 @@ export class FoundationInquiriesService {
     }
 
     // Require multiple independent signs of generated text to spare unusual names.
-    const generated = spec.required.filter((key) => {
+    const generated = [...allowed].filter((key) => {
       const value = this.stringify(fields[key]);
       return (
         /^[a-zA-Z]{15,}$/.test(value) &&
