@@ -123,6 +123,8 @@ describe('BotInstanceStore', () => {
         providerId: 'prov-1',
         label: null,
         phoneNumber: null,
+        clinicId: null,
+        gatewayUrl: null,
         status: 'CONNECTED',
         apiKeyCipher: secrets.encrypt(INSTANCE_KEY),
         webhookUrl: null,

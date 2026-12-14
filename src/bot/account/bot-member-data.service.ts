@@ -1,3 +1,4 @@
+import { phoneNeededReply } from '../identity/phone-needed';
 import { Injectable, Logger } from '@nestjs/common';
 import { AppointmentStatus, Prisma } from '@prisma/client';
 import { AuthService } from '../../auth/auth.service';
@@ -19,7 +20,8 @@ type RequestScope = MemberDataScope | MembershipPaymentScope;
 
 interface MemberRef {
   id: string;
-  phoneNumber: string;
+  /** Null for a privacy-id (LID) contact who has not confirmed a number. */
+  phoneNumber: string | null;
 }
 
 const OTP_WINDOW_MS = 10 * 60 * 1000;
@@ -179,6 +181,12 @@ export class BotMemberDataService {
     member: MemberRef,
     scope: RequestScope,
   ): Promise<string> {
+    if (!member.phoneNumber) {
+      // No number to send the SMS code to: ask for it first.
+      return phoneNeededReply(
+        isMembershipPaymentScope(scope) ? 'payment' : 'records',
+      );
+    }
     const verified = await this.prisma.botDataAccessSession.findFirst({
       where: {
         memberId: member.id,
@@ -276,7 +284,7 @@ export class BotMemberDataService {
       orderBy: { createdAt: 'desc' },
     });
 
-    if (!session) {
+    if (!session || !member.phoneNumber) {
       return {
         reply:
           'There is no verification in progress. Ask me for your payments, appointments, visits or claims and I will send a fresh code.',
@@ -334,9 +342,18 @@ export class BotMemberDataService {
   }
 
   private buildVerifiedReply(member: MemberRef, scope: RequestScope, sessionId: string) {
-    return isMembershipPaymentScope(scope)
-      ? this.membershipPayments.offer(member.id, scope, sessionId, member.phoneNumber)
-      : this.buildReply(member.id, scope);
+    if (isMembershipPaymentScope(scope)) {
+      // Callers only reach here after an SMS code to member.phoneNumber matched.
+      return member.phoneNumber
+        ? this.membershipPayments.offer(
+            member.id,
+            scope,
+            sessionId,
+            member.phoneNumber,
+          )
+        : phoneNeededReply('payment');
+    }
+    return this.buildReply(member.id, scope);
   }
 
   private verificationPrompt(scope: RequestScope): string {

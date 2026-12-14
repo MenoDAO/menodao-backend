@@ -11,7 +11,7 @@ datasource db {
 // Member/User model
 model Member {
   id             String   @id @default(uuid())
-  phoneNumber    String   @unique
+  phoneNumber    String?  @unique // null for WhatsApp privacy-ID (LID) contacts until they share a number
   fullName       String?
   location       String?
   walletAddress  String?  @unique

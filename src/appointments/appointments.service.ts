@@ -936,7 +936,7 @@ export class AppointmentsService {
           appointmentId: appointment.id,
           kind,
           channel: AppointmentChannel.SMS,
-          recipient: appointment.member.phoneNumber,
+          recipient: appointment.member.phoneNumber ?? '',
           status: sms.success ? 'SENT' : 'FAILED',
           errorMessage: sms.error || null,
         },

@@ -519,7 +519,9 @@ export class SubscriptionsService {
           data: { isActive: false },
         });
         deactivatedCount++;
-        deactivatedMembers.push(subscription.member.phoneNumber);
+        deactivatedMembers.push(
+          subscription.member.phoneNumber ?? subscription.member.id,
+        );
         this.logger.log(
           `Deactivated subscription for ${subscription.member.phoneNumber}`,
         );

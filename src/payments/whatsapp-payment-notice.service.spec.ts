@@ -1,3 +1,4 @@
+import { NoConversationChannelError } from '../bot/whatsapp-clients/openwa-context';
 import { WhatsappPaymentNoticeService } from './whatsapp-payment-notice.service';
 
 function setup() {
@@ -80,5 +81,31 @@ it('leaves a failed WhatsApp send available for retry', async () => {
   expect(prisma.whatsappPaymentNotice.update).toHaveBeenCalledTimes(1);
   expect(prisma.whatsappPaymentNotice.update).toHaveBeenCalledWith(
     expect.objectContaining({ where: { id: 'paid' } }),
+  );
+});
+
+it('closes a notice when the member has no conversation to send it on', async () => {
+  const { prisma, whatsapp, service } = setup();
+  whatsapp.sendTextMessage.mockRejectedValue(new NoConversationChannelError());
+  await service.sendPending();
+  // Both notices are finished instead of retried from some other number.
+  const finished = prisma.whatsappPaymentNotice.update.mock.calls.map(
+    ([args]: [{ where: { id: string }; data: { finishedAt?: Date } }]) =>
+      args.data.finishedAt instanceof Date ? args.where.id : null,
+  );
+  expect(finished).toEqual(['failed', 'paid']);
+});
+
+it('addresses a privacy-id member by their WhatsApp id', async () => {
+  const { prisma, whatsapp, service } = setup();
+  prisma.member.findUnique.mockResolvedValue({
+    phoneNumber: null,
+    whatsappId: '456@lid',
+    whatsappUnsubscribedAt: null,
+  } as never);
+  await service.sendPending();
+  expect(whatsapp.sendTextMessage).toHaveBeenCalledWith(
+    '456@lid',
+    expect.any(String),
   );
 });

@@ -35,7 +35,8 @@ export interface BotActor {
 export interface BotActionContext {
   actor: BotActor;
   memberId: string;
-  memberPhone: string;
+  /** Null for a privacy-id (LID) contact without a confirmed number. */
+  memberPhone: string | null;
   /** WhatsApp identity used to match an admin phone (may be an @lid). */
   senderId: string;
   language: 'en' | 'sw';

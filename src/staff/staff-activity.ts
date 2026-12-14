@@ -31,7 +31,7 @@ export function activityFromVisits(
     id: string;
     checkedInAt: Date;
     dischargedAt: Date | null;
-    member: { fullName: string | null; phoneNumber: string } | null;
+    member: { fullName: string | null; phoneNumber: string | null } | null;
   }>,
 ): ActivityItem[] {
   const items: ActivityItem[] = [];
@@ -63,7 +63,7 @@ export function activityFromAppointmentEvents(
     createdAt: Date;
     appointment: {
       clinic?: { name: string } | null;
-      member?: { fullName: string | null; phoneNumber: string } | null;
+      member?: { fullName: string | null; phoneNumber: string | null } | null;
     } | null;
   }>,
 ): ActivityItem[] {

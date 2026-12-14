@@ -1,3 +1,4 @@
+import { phoneNeededReply } from '../identity/phone-needed';
 import { BotMembershipPaymentService } from '../account/bot-membership-payment.service';
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -266,8 +267,11 @@ export class VoicePipelineService {
     );
 
     // Resolve existing Member by phone — no bot signup for known numbers.
+    // A privacy id (LID) is not a phone number and is matched by whatsappId.
     const member = await this.identity.resolveMember({
-      phoneDigitsFallback: senderPhone,
+      phoneDigitsFallback: senderPhone.toLowerCase().endsWith('@lid')
+        ? null
+        : senderPhone,
       whatsappId,
     });
     if (!member) {
@@ -784,7 +788,7 @@ export class VoicePipelineService {
 
   private async runAvailabilityInquiry(
     transcriptText: string,
-    senderPhone: string,
+    senderPhone: string | null,
     userId: string,
     sessionUuid: string,
     detectedLanguage: string | undefined,
@@ -807,7 +811,7 @@ export class VoicePipelineService {
     });
     return {
       intakeUuid: sessionUuid,
-      senderPhone,
+      senderPhone: senderPhone ?? '',
       transcript: transcriptText,
       detectedLanguage,
       intent: 'AVAILABILITY_INQUIRY',
@@ -819,13 +823,31 @@ export class VoicePipelineService {
 
   private async runBookingDraftTurn(
     transcriptText: string,
-    senderPhone: string,
+    senderPhone: string | null,
     userId: string,
     sessionUuid: string,
     detectedLanguage?: string,
     language: 'en' | 'sw' = 'en',
     memberName: string | null = null,
   ): Promise<PipelineExecutionResult> {
+    if (!senderPhone) {
+      // Privacy-id contact: questions are answered without a number, but a
+      // booking needs one (confirmations, reminders, payment).
+      const reply = phoneNeededReply('booking', language);
+      await this.prisma.botMessageLog.create({
+        data: { memberId: userId, role: 'assistant', content: reply },
+      });
+      return {
+        intakeUuid: sessionUuid,
+        senderPhone: '',
+        transcript: transcriptText,
+        detectedLanguage,
+        intent: 'BOOKING_SESSION',
+        intentConfidence: 1,
+        patientMessage: reply,
+        status: 'completed',
+      };
+    }
     const { reply, triageFlag } = await this.bookingService.handleDraftTurn(
       transcriptText,
       senderPhone,

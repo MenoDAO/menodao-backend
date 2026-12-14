@@ -13,6 +13,8 @@ import { FlaresendApiClient } from '../whatsapp-clients/flaresend-api.client';
 import { WaboxappApiClient } from '../whatsapp-clients/waboxapp-api.client';
 import { WhatsappApiClient } from '../whatsapp-clients/whatsapp-api.client';
 import { BotIdentityService } from '../identity/bot-identity.service';
+import { BotPhoneLinkService } from '../identity/bot-phone-link.service';
+import { extractSharedPhone, phoneNeededReply } from '../identity/phone-needed';
 import { BotChatService } from '../chat/bot-chat.service';
 import { BotMembershipPaymentService, matchMembershipConfirmation, paymentQuoteReference, type MembershipPaymentScope } from '../account/bot-membership-payment.service';
 import { BotMemberDataService } from '../account/bot-member-data.service';
@@ -72,6 +74,7 @@ export class BotGatewayService {
     private readonly configService: ConfigService,
     private readonly voicePipelineService: VoicePipelineService,
     private readonly identity: BotIdentityService,
+    private readonly phoneLink: BotPhoneLinkService,
     private readonly chatService: BotChatService,
     private readonly memberDataService: BotMemberDataService,
     private readonly membershipPayments: BotMembershipPaymentService,
@@ -266,9 +269,8 @@ export class BotGatewayService {
             : whatsappId,
           whatsappId,
         });
-        const recipientPhone =
-          member?.phoneNumber ??
-          (this.isLid(whatsappId) ? undefined : whatsappId);
+        // A privacy-id (LID) contact without a number is answered on the LID.
+        const recipientPhone = member?.phoneNumber ?? whatsappId;
         if (!recipientPhone) return;
         if (member) {
           await this.chatService.recordInbound({
@@ -388,8 +390,7 @@ export class BotGatewayService {
         : whatsappId,
       whatsappId,
     });
-    const recipientPhone =
-      member?.phoneNumber ?? (this.isLid(whatsappId) ? undefined : whatsappId);
+    const recipientPhone = member?.phoneNumber ?? whatsappId;
 
     if (member) {
       await this.chatService.recordInbound({
@@ -582,6 +583,8 @@ export class BotGatewayService {
       contactName,
     });
     if (!member) return;
+    // Privacy-id (LID) contacts without a number are answered on the LID.
+    const replyTo = member.phoneNumber ?? senderId;
 
     const chatContext: ChatContext = {
       memberId: member.id,
@@ -601,18 +604,52 @@ export class BotGatewayService {
       const reply = stop
         ? (sw ? 'Nimesitisha ujumbe wa kiotomatiki wa WhatsApp.' : 'I’ve stopped automated WhatsApp messages.')
         : (sw ? 'Ujumbe wa kiotomatiki wa WhatsApp umewashwa.' : 'Automated WhatsApp messages are on.');
-      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      await this.sendTextSafely(replyTo, reply, chatContext);
       return;
     }
 
     if (/^caption\s/i.test(messageText.trim())) {
       const reply = await this.fieldDataService.addCaption(
-        [senderId, fallbackPhone, member.phoneNumber],
+        [senderId, fallbackPhone, member.phoneNumber].filter(
+          (value): value is string => Boolean(value),
+        ),
         senderId,
         messageText,
       );
       if (reply) {
-        await this.sendTextSafely(member.phoneNumber, reply);
+        await this.sendTextSafely(replyTo, reply);
+        return;
+      }
+    }
+
+    const trimmedForLink = (messageText || '').trim();
+    if (!member.phoneNumber) {
+      // Adding a number to a privacy-id contact: the number and the SMS code
+      // are kept out of the chat archive, like payer numbers.
+      const language = member.preferredLanguage;
+      if (
+        /^\d{6}$/.test(trimmedForLink) &&
+        (await this.phoneLink.hasPending(member.id))
+      ) {
+        const outcome = await this.phoneLink.verify(
+          member.id,
+          trimmedForLink,
+          language,
+        );
+        await this.sendTextSafely(replyTo, outcome.reply, {
+          ...chatContext,
+          memberId: outcome.kind === 'linked' ? outcome.memberId : member.id,
+        });
+        return;
+      }
+      const sharedPhone = extractSharedPhone(trimmedForLink);
+      if (sharedPhone) {
+        const reply = await this.phoneLink.start(
+          member.id,
+          sharedPhone,
+          language,
+        );
+        await this.sendTextSafely(replyTo, reply, chatContext);
         return;
       }
     }
@@ -628,7 +665,7 @@ export class BotGatewayService {
         { id: member.id, phoneNumber: member.phoneNumber },
         trimmed,
       );
-      await this.sendTextSafely(member.phoneNumber, result.reply, chatContext);
+      await this.sendTextSafely(replyTo, result.reply, chatContext);
       return;
     }
 
@@ -637,7 +674,7 @@ export class BotGatewayService {
 
     if (/^(?:please )?(?:retry(?: (?:my |the )?payment)?|try (?:the )?payment again)[.!]?$/i.test(trimmed)) {
       const reply = await this.membershipPayments.retry(member.id, restartPayment);
-      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      await this.sendTextSafely(replyTo, reply, chatContext);
       return;
     }
 
@@ -650,20 +687,20 @@ export class BotGatewayService {
       const reply = await this.membershipPayments.confirm(
         member.id, confirmation?.[1] ?? latestQuote?.code, restartPayment,
       );
-      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      await this.sendTextSafely(replyTo, reply, chatContext);
       return;
     }
 
     const waitingForVerification = await this.memberDataService.pendingPaymentVerificationReply(member.id, trimmed);
     if (waitingForVerification) {
-      await this.sendTextSafely(member.phoneNumber, waitingForVerification, chatContext);
+      await this.sendTextSafely(replyTo, waitingForVerification, chatContext);
       return;
     }
 
     if (this.membershipPayments.isPlanFollowUp(trimmed)) {
       const quote = await this.membershipPayments.paymentPromptReply(member.id);
       if (quote) {
-        await this.sendTextSafely(member.phoneNumber, quote, chatContext);
+        await this.sendTextSafely(replyTo, quote, chatContext);
         return;
       }
     }
@@ -673,7 +710,7 @@ export class BotGatewayService {
     const alternative = await this.membershipPayments.acceptPayerReply(member.id, trimmed, restartPayment);
     if (payer || alternative) {
       const reply = alternative ?? await this.membershipPayments.changePayer(member.id, payer?.[1] ?? '');
-      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      await this.sendTextSafely(replyTo, reply, chatContext);
       return;
     }
 
@@ -681,16 +718,20 @@ export class BotGatewayService {
       const quote = await this.membershipPayments.paymentPromptReply(member.id);
       const previous = quote ? null : await this.membershipPayments.recentPaymentRequest(member.id);
       if (quote) {
-        await this.sendTextSafely(member.phoneNumber, quote, chatContext);
+        await this.sendTextSafely(replyTo, quote, chatContext);
         return;
       }
       if (previous) {
-        await this.sendTextSafely(member.phoneNumber, await restartPayment(previous), chatContext);
+        await this.sendTextSafely(
+          replyTo,
+          await restartPayment(previous),
+          chatContext,
+        );
         return;
       }
       if (/\b(?:stk|m-?pesa)\b/i.test(trimmed)) {
         await this.sendTextSafely(
-          member.phoneNumber,
+          replyTo,
           'I can send an M-Pesa prompt once you verify and confirm the amount. Tell me your plan and billing period, for example “Bronze monthly”, or say “pay membership” for your existing plan.',
         );
         return;
@@ -711,7 +752,7 @@ export class BotGatewayService {
     if (
       await this.handleVoucherMessage({
         member,
-        recipientPhone: member.phoneNumber,
+        recipientPhone: replyTo,
         messageText,
         chatContext,
       })
@@ -721,7 +762,7 @@ export class BotGatewayService {
 
     if (/^(?:membership options|membership plans|vifurushi vya uanachama)[.!?]?$/i.test(trimmed)) {
       await this.sendTextSafely(
-        member.phoneNumber,
+        replyTo,
         this.membershipPayments.describePlans(),
         chatContext,
       );
@@ -729,7 +770,8 @@ export class BotGatewayService {
     }
 
     if (/\b(?:donate|donation|support the foundation)\b/i.test(trimmed)) {
-      await this.sendTextSafely(member.phoneNumber,
+      await this.sendTextSafely(
+        replyTo,
         'Thank you for wanting to support the Dr. Papi Foundation. Donations are optional and separate from membership. You can reach the Foundation at info@drpapifoundation.org.',
         chatContext,
       );
@@ -748,13 +790,13 @@ export class BotGatewayService {
         { id: member.id, phoneNumber: member.phoneNumber },
         membershipScope,
       );
-      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      await this.sendTextSafely(replyTo, reply, chatContext);
       return;
     }
 
     const planChoice = this.membershipPayments.planChoiceReply(trimmed);
     if (planChoice) {
-      await this.sendTextSafely(member.phoneNumber, planChoice, chatContext);
+      await this.sendTextSafely(replyTo, planChoice, chatContext);
       return;
     }
 
@@ -764,17 +806,17 @@ export class BotGatewayService {
         { id: member.id, phoneNumber: member.phoneNumber },
         scope,
       );
-      await this.sendTextSafely(member.phoneNumber, reply, chatContext);
+      await this.sendTextSafely(replyTo, reply, chatContext);
       return;
     }
 
     const replyText = await this.generateReplyText({
       memberId: member.id,
-      recipientPhone: member.phoneNumber,
+      recipientPhone: replyTo,
       messageText,
       senderId,
     });
-    await this.sendTextSafely(member.phoneNumber, replyText, chatContext);
+    await this.sendTextSafely(replyTo, replyText, chatContext);
   }
 
   /** Shared reply generation: static override (if configured) or the AI pipeline. */
@@ -843,7 +885,13 @@ export class BotGatewayService {
   }
 
   private async handleVoucherMessage(params: {
-    member: { id: string; phoneNumber: string; fullName?: string | null; name?: string | null };
+    member: {
+      id: string;
+      phoneNumber: string | null;
+      fullName?: string | null;
+      name?: string | null;
+      preferredLanguage?: string | null;
+    };
     recipientPhone: string;
     messageText: string;
     chatContext: ChatContext;
@@ -877,6 +925,14 @@ export class BotGatewayService {
         return true;
       }
 
+      if (!params.member.phoneNumber) {
+        await this.sendTextSafely(
+          params.recipientPhone,
+          phoneNeededReply('voucher', params.member.preferredLanguage),
+          params.chatContext,
+        );
+        return true;
+      }
       const redeemed = await this.voucherService.redeemByCode(normalized, {
         redeemedBy:
           params.member.name ||

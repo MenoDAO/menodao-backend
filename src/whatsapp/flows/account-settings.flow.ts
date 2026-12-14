@@ -471,7 +471,7 @@ export class AccountSettingsFlow {
    * Requirement 10.5 + 12.3: format +254***{last4}.
    * E.g. +254712345678 → +254***5678
    */
-  private maskPhone(phone: string): string {
+  private maskPhone(phone: string | null): string {
     if (!phone) return '+254***????';
     // Normalise to E.164 if needed
     const e164 = phone.startsWith('+') ? phone : `+${phone}`;

@@ -1,26 +1,38 @@
-import { runInOpenWaContext } from './openwa-context';
+import {
+  NoConversationChannelError,
+  runInLegacyReplyContext,
+  runInOpenWaContext,
+} from './openwa-context';
 import { RoutingWhatsappClient } from './routing-whatsapp.client';
 
-function setup(contactSession: string | null = null) {
-  const fallback = {
+type Route =
+  | { provider: 'openwa'; sessionId: string }
+  | { provider: 'legacy' }
+  | null;
+
+function setup(route: Route = null) {
+  const legacy = {
     sendTextMessage: jest.fn().mockResolvedValue(undefined),
     markMessageAsRead: jest.fn().mockResolvedValue(undefined),
     downloadMedia: jest.fn(),
   };
   const openWa = {
     sendTextFromSession: jest.fn().mockResolvedValue(undefined),
-    sessionForContact: jest.fn().mockResolvedValue(contactSession),
+    routeForContact: jest.fn().mockResolvedValue(route),
   };
   return {
-    fallback,
+    legacy,
     openWa,
-    client: new RoutingWhatsappClient(fallback, openWa as never),
+    client: new RoutingWhatsappClient(legacy, openWa as never),
   };
 }
 
-describe('RoutingWhatsappClient', () => {
+describe('RoutingWhatsappClient (clinic-only sending)', () => {
   it('replies from the session the inbound message arrived on', async () => {
-    const { client, fallback, openWa } = setup();
+    const { client, legacy, openWa } = setup({
+      provider: 'openwa',
+      sessionId: 'other',
+    });
     await runInOpenWaContext({ sessionId: 's1' }, () =>
       client.sendTextMessage('254712345678', 'hi'),
     );
@@ -29,45 +41,83 @@ describe('RoutingWhatsappClient', () => {
       '254712345678',
       'hi',
     );
-    expect(openWa.sessionForContact).not.toHaveBeenCalled();
-    expect(fallback.sendTextMessage).not.toHaveBeenCalled();
+    expect(openWa.routeForContact).not.toHaveBeenCalled();
+    expect(legacy.sendTextMessage).not.toHaveBeenCalled();
   });
 
-  it('sends a proactive notice from the contact’s clinic session', async () => {
-    const { client, fallback, openWa } = setup('s9');
+  it('replies to a legacy inbound message on the legacy number', async () => {
+    const { client, legacy, openWa } = setup({
+      provider: 'openwa',
+      sessionId: 's9',
+    });
+    await runInLegacyReplyContext(() =>
+      client.sendTextMessage('254712345678', 'hi'),
+    );
+    expect(legacy.sendTextMessage).toHaveBeenCalledWith('254712345678', 'hi');
+    expect(openWa.sendTextFromSession).not.toHaveBeenCalled();
+  });
+
+  it('sends a notice from the clinic session the contact talks to', async () => {
+    const { client, legacy, openWa } = setup({
+      provider: 'openwa',
+      sessionId: 's9',
+    });
     await client.sendTextMessage('254712345678', 'receipt');
     expect(openWa.sendTextFromSession).toHaveBeenCalledWith(
       's9',
       '254712345678',
       'receipt',
     );
-    expect(fallback.sendTextMessage).not.toHaveBeenCalled();
+    expect(legacy.sendTextMessage).not.toHaveBeenCalled();
   });
 
-  it('keeps everyone else on the fallback provider', async () => {
-    const { client, fallback, openWa } = setup(null);
+  it('sends a notice on the legacy number only when that is the conversation', async () => {
+    const { client, legacy, openWa } = setup({ provider: 'legacy' });
     await client.sendTextMessage('254712345678', 'hello');
-    expect(fallback.sendTextMessage).toHaveBeenCalledWith(
+    expect(legacy.sendTextMessage).toHaveBeenCalledWith(
       '254712345678',
       'hello',
     );
     expect(openWa.sendTextFromSession).not.toHaveBeenCalled();
   });
 
-  it('falls back when the session lookup fails', async () => {
-    const { client, fallback, openWa } = setup();
-    openWa.sessionForContact.mockRejectedValue(new Error('db down'));
-    await client.sendTextMessage('254712345678', 'hello');
-    expect(fallback.sendTextMessage).toHaveBeenCalled();
+  it('refuses when the contact has no conversation with any number', async () => {
+    const { client, legacy, openWa } = setup(null);
+    await expect(
+      client.sendTextMessage('254712345678', 'hello'),
+    ).rejects.toBeInstanceOf(NoConversationChannelError);
+    expect(legacy.sendTextMessage).not.toHaveBeenCalled();
+    expect(openWa.sendTextFromSession).not.toHaveBeenCalled();
+  });
+
+  it('never falls back to another number when the clinic send fails', async () => {
+    const { client, legacy, openWa } = setup({
+      provider: 'openwa',
+      sessionId: 's9',
+    });
+    openWa.sendTextFromSession.mockRejectedValue(new Error('session down'));
+    await expect(client.sendTextMessage('254712345678', 'x')).rejects.toThrow(
+      'session down',
+    );
+    expect(legacy.sendTextMessage).not.toHaveBeenCalled();
+  });
+
+  it('never falls back when the route lookup fails', async () => {
+    const { client, legacy, openWa } = setup();
+    openWa.routeForContact.mockRejectedValue(new Error('db down'));
+    await expect(client.sendTextMessage('254712345678', 'x')).rejects.toThrow(
+      'db down',
+    );
+    expect(legacy.sendTextMessage).not.toHaveBeenCalled();
   });
 
   it('does not send read receipts for OpenWA conversations', async () => {
-    const { client, fallback } = setup();
+    const { client, legacy } = setup();
     await runInOpenWaContext({ sessionId: 's1' }, () =>
       client.markMessageAsRead('m1'),
     );
-    expect(fallback.markMessageAsRead).not.toHaveBeenCalled();
+    expect(legacy.markMessageAsRead).not.toHaveBeenCalled();
     await client.markMessageAsRead('m2');
-    expect(fallback.markMessageAsRead).toHaveBeenCalledWith('m2');
+    expect(legacy.markMessageAsRead).toHaveBeenCalledWith('m2');
   });
 });

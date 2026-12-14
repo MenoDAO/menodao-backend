@@ -3,6 +3,7 @@ import type { ConfigService } from '@nestjs/config';
 import type { PrismaService } from '../../prisma/prisma.service';
 import type { VoicePipelineService } from '../voice-pipeline/voice-pipeline.service';
 import type { BotIdentityService } from '../identity/bot-identity.service';
+import type { BotPhoneLinkService } from '../identity/bot-phone-link.service';
 import type { BotChatService } from '../chat/bot-chat.service';
 import type { BotMemberDataService } from '../account/bot-member-data.service';
 import type { AdminWhatsappAccessService } from '../admin/admin-whatsapp-access.service';
@@ -23,7 +24,7 @@ interface PipelineResult {
   patientMessage: string;
 }
 
-function build(env: Record<string, string> = {}) {
+function build(env: Record<string, string> = {}, memberOverride: Record<string, unknown> = {}) {
   const processTextPipeline = jest.fn<
     Promise<PipelineResult>,
     [string, string, unknown, unknown, string]
@@ -34,6 +35,7 @@ function build(env: Record<string, string> = {}) {
 
   const member = {
     id: 'guest', phoneNumber: '+254712345678', isVerified: false, preferredLanguage: null,
+    ...memberOverride,
   };
   const voucher = { verifyPublic: jest.fn().mockResolvedValue({ valid: true }), redeemByCode: jest.fn().mockResolvedValue({ status: 'REDEEMED' }) };
   const sendTextMessage = jest.fn().mockResolvedValue(undefined);
@@ -43,11 +45,17 @@ function build(env: Record<string, string> = {}) {
   jest.spyOn(membershipPayments, 'acceptPayerReply').mockResolvedValue(null);
   const pendingPaymentVerificationReply = jest.fn().mockResolvedValue(null);
   jest.spyOn(membershipPayments, 'paymentPromptReply').mockResolvedValue(null);
+  const phoneLink = {
+    hasPending: jest.fn().mockResolvedValue(false),
+    start: jest.fn().mockResolvedValue('I have sent a 6-digit code to the number ending 0035.'),
+    verify: jest.fn(),
+  };
   const service = new BotGatewayService(
     {} as PrismaService,
     config,
     { processTextPipeline } as unknown as VoicePipelineService,
     { resolveMember: jest.fn().mockResolvedValue(member) } as unknown as BotIdentityService,
+    phoneLink as unknown as BotPhoneLinkService,
     {
       recordInbound: jest.fn().mockResolvedValue(undefined),
       recordOutbound: jest.fn().mockResolvedValue(undefined),
@@ -70,7 +78,7 @@ function build(env: Record<string, string> = {}) {
     }
   ).generateReplyText.bind(service) as (params: ReplyParams) => Promise<string>;
 
-  return { membershipPayments, generateReplyText, processTextPipeline, service, sendTextMessage, voucher, latestSentReply, handleRequest, pendingPaymentVerificationReply };
+  return { phoneLink, membershipPayments, generateReplyText, processTextPipeline, service, sendTextMessage, voucher, latestSentReply, handleRequest, pendingPaymentVerificationReply };
 }
 
 const params: ReplyParams = {
@@ -209,5 +217,37 @@ describe('payment verification is handled before conversational replies', () => 
     });
     expect(processTextPipeline).not.toHaveBeenCalled();
     expect(sendTextMessage).toHaveBeenCalledWith('+254712345678', expect.stringContaining('No M-Pesa prompt has been sent'));
+  });
+
+  describe('privacy-id (LID) contacts without a number', () => {
+    const lid = { phoneNumber: null, whatsappId: '456@lid' };
+    const send = (service: BotGatewayService, messageText: string) =>
+      (service as any).handleUserTextMessage({
+        senderId: '456@lid', fallbackPhone: undefined, messageId: 'm', messageText,
+      });
+
+    it('answers questions on the privacy id', async () => {
+      const { service, sendTextMessage, processTextPipeline } = build({}, lid);
+      processTextPipeline.mockResolvedValue({ patientMessage: 'We open at 8am.' });
+      await send(service, 'what time do you open?');
+      expect(sendTextMessage).toHaveBeenCalledWith('456@lid', 'We open at 8am.');
+    });
+
+    it('starts SMS verification when the contact shares a number', async () => {
+      const { service, sendTextMessage, phoneLink, processTextPipeline } = build({}, lid);
+      await send(service, '0712 345 678');
+      expect(phoneLink.start).toHaveBeenCalledWith('guest', '+254712345678', null);
+      expect(sendTextMessage).toHaveBeenCalledWith('456@lid', expect.stringContaining('6-digit code'));
+      expect(processTextPipeline).not.toHaveBeenCalled();
+    });
+
+    it('verifies a 6-digit code against the pending phone link', async () => {
+      const { service, sendTextMessage, phoneLink } = build({}, lid);
+      phoneLink.hasPending.mockResolvedValue(true);
+      phoneLink.verify.mockResolvedValue({ kind: 'linked', memberId: 'guest', reply: 'Thank you, your number is confirmed.' });
+      await send(service, '123456');
+      expect(phoneLink.verify).toHaveBeenCalledWith('guest', '123456', null);
+      expect(sendTextMessage).toHaveBeenCalledWith('456@lid', 'Thank you, your number is confirmed.');
+    });
   });
 });
