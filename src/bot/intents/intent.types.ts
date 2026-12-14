@@ -179,6 +179,7 @@ export interface IntentEntities {
 }
 
 export interface IntentClassification {
+  language?: 'en' | 'sw';
   intent: IntentType;
   confidence: number;
   /** Optional action the model believes should run now. Server validates it. */

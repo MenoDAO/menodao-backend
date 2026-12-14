@@ -49,6 +49,19 @@ describe('Dr. Papi system prompt', () => {
     expect(prompt).not.toContain('—');
   });
 
+  it.each(['en', 'sw'])('prioritises the current message over the %s default', (language) => {
+    const prompt = buildDrPapiSystemPrompt({
+      clinicContext: '',
+      insuranceContext: '',
+      language,
+    });
+
+    expect(prompt).toContain("language of the member's latest meaningful message");
+    expect(prompt).toContain('African languages beyond English and Swahili');
+    expect(prompt).toContain('continue the language of the recent conversation');
+    expect(prompt).toContain('only as the default');
+  });
+
   it('recognises consent to book during a symptom conversation', () => {
     const prompt = buildIntentClassificationPrompt('my tooth is sore');
 
