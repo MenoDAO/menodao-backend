@@ -20,7 +20,9 @@ export class FilterService {
       },
     });
 
-    return members.map((m) => m.phoneNumber);
+    return members
+      .map((m) => m.phoneNumber)
+      .filter((phone): phone is string => Boolean(phone));
   }
 
   /**

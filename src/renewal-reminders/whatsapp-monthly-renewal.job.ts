@@ -4,6 +4,7 @@ import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { DateTime } from 'luxon';
 import { PATIENT_WHATSAPP_CLIENT } from '../bot/whatsapp-clients/routing-whatsapp.client';
+import { NoConversationChannelError } from '../bot/whatsapp-clients/openwa-context';
 import type { IWhatsappClient } from '../bot/whatsapp-clients/whatsapp-provider.interface';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -52,7 +53,12 @@ export class WhatsappMonthlyRenewalJob {
         },
         orderBy: { id: 'asc' },
         take: 100,
-        select: { id: true, phoneNumber: true, preferredLanguage: true },
+        select: {
+          id: true,
+          phoneNumber: true,
+          whatsappId: true,
+          preferredLanguage: true,
+        },
       });
       for (const member of members) {
         const claimed = await this.prisma.member.updateMany({
@@ -65,8 +71,13 @@ export class WhatsappMonthlyRenewalJob {
             member.preferredLanguage === 'sw'
               ? 'Kikumbusho cha MenoDAO: malipo yako ya Bronze ya KES 350 ya mwezi huu yanahitajika. Kujadiliana kuhusu malipo, jibu *Pay Bronze monthly*. Kusitisha vikumbusho, jibu *Stop*.'
               : 'A MenoDAO reminder: your KES 350 Bronze payment is due this month. Reply *Pay Bronze monthly* to pay by M-Pesa, or *Stop* to stop these messages.';
-          await this.whatsapp.sendTextMessage(member.phoneNumber, message);
-        } catch {
+          const to = member.whatsappId ?? member.phoneNumber;
+          if (!to) continue;
+          await this.whatsapp.sendTextMessage(to, message);
+        } catch (error) {
+          // No conversation with this member: clinic-only sending means no
+          // number may remind them. The claim stays so it is not retried.
+          if (error instanceof NoConversationChannelError) continue;
           // A provider timeout can mean the message sent. Keep the claim so
           // the second scheduled run does not send the same reminder again.
           this.logger.warn(

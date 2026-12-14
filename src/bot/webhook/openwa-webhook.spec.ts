@@ -96,11 +96,30 @@ describe('OpenWA webhook', () => {
       payload: { data: { from: '254700000001@c.us' } },
       chatId: '456@lid',
     });
+  });
+
+  it('keeps a privacy ID whose number is hidden, keyed on the LID', async () => {
+    const lid = {
+      ...event,
+      data: { ...event.data, from: '456@lid', chatId: '456@lid' },
+    };
     expect(
       await normalizeOpenWaEvent(lid, session, () =>
         Promise.resolve(undefined),
       ),
-    ).toBeNull();
+    ).toMatchObject({
+      payload: { data: { from: '456@lid' } },
+      phone: '456@lid',
+      chatId: '456@lid',
+    });
+  });
+
+  it('never turns a malformed sender into a contact', async () => {
+    const odd = {
+      ...event,
+      data: { ...event.data, from: 'abc@lid', chatId: 'abc@lid' },
+    };
+    expect(await normalizeOpenWaEvent(odd, session, resolvePhone)).toBeNull();
   });
 
   it('ignores self-messages, groups and other sessions', async () => {

@@ -15,7 +15,7 @@ export class BotActorService {
 
   async resolve(params: {
     memberId: string;
-    memberPhone: string;
+    memberPhone: string | null;
     senderId: string;
     memberName?: string | null;
   }): Promise<BotActor> {

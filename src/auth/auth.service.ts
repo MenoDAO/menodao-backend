@@ -206,6 +206,9 @@ export class AuthService {
         expiresAt: {
           gt: new Date(),
         },
+        // A WhatsApp phone-link code is bound to a Member that does not own
+        // this number yet; it must never sign anyone in.
+        member: { is: { phoneNumber: normalizedPhone } },
       },
       orderBy: { createdAt: 'desc' },
       include: {
@@ -264,7 +267,7 @@ export class AuthService {
 
   private issueSession(member: {
     id: string;
-    phoneNumber: string;
+    phoneNumber: string | null;
     fullName: string | null;
     location: string | null;
     walletAddress: string | null;

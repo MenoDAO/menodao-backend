@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unsafe-member-access -- provider payloads are untyped JSON */
+import { runInLegacyReplyContext } from '../whatsapp-clients/openwa-context';
 import {
   Body,
   Controller,
@@ -117,7 +118,9 @@ export class BotGatewayController {
     this.logger.log(
       `FlareSend webhook received: event=${payload?.event ?? 'unknown'}, senderType=${String(payload?.data?.from ?? '').endsWith('@lid') ? 'lid' : 'phone'}`,
     );
-    this.gateway.processWebhookPayload(payload).catch((error) => {
+    runInLegacyReplyContext(() =>
+      this.gateway.processWebhookPayload(payload),
+    ).catch((error) => {
       this.logger.error(
         `Unhandled error while processing webhook payload: ${
           error instanceof Error ? error.message : String(error)
@@ -137,7 +140,9 @@ export class BotGatewayController {
     this.logger.log(
       `Waboxapp webhook received: event=${payload?.event ?? 'unknown'}, messageId=${payload?.message?.uid ?? payload?.m?.uid ?? 'unknown'}`,
     );
-    this.gateway.processWebhookPayload(payload).catch((error) => {
+    runInLegacyReplyContext(() =>
+      this.gateway.processWebhookPayload(payload),
+    ).catch((error) => {
       this.logger.error(
         `Unhandled error while processing webhook payload: ${
           error instanceof Error ? error.message : String(error)

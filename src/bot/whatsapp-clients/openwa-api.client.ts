@@ -5,6 +5,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import {
   OPENWA_PROVIDER,
   currentOpenWaSession,
+  NoConversationChannelError,
   openWaProviderId,
   sessionIdFromProviderId,
 } from './openwa-context';
@@ -58,6 +59,19 @@ export class OpenWaRequestError extends Error {
   }
 }
 
+export type ContactRoute =
+  | { provider: 'openwa'; sessionId: string }
+  | { provider: 'legacy' };
+
+const LID_RE = /^\d+@lid$/;
+
+/** Archive contactId form: international digits, or "<id>@lid". */
+export function contactKey(contact: string): string {
+  const value = (contact || '').trim().toLowerCase();
+  if (LID_RE.test(value)) return value;
+  return value.replace(/^\+/, '');
+}
+
 type GatewayRequest = {
   method: 'GET' | 'POST';
   path: string;
@@ -85,7 +99,7 @@ export class OpenWaApiClient implements IWhatsappClient {
   >();
   private readonly contactCache = new Map<
     string,
-    { at: number; sessionId: string | null }
+    { at: number; route: ContactRoute | null }
   >();
 
   constructor(
@@ -99,37 +113,54 @@ export class OpenWaApiClient implements IWhatsappClient {
 
   // ---------------------------------------------------------------- routing
 
-  /** The session a send to `phone` should use, or null when none applies. */
-  async sessionFor(phone: string): Promise<string | null> {
-    return currentOpenWaSession() ?? (await this.sessionForContact(phone));
+  /** The session a send to `contact` should use, or null when none applies. */
+  async sessionFor(contact: string): Promise<string | null> {
+    return currentOpenWaSession() ?? (await this.sessionForContact(contact));
   }
 
-  async sessionForContact(phone: string): Promise<string | null> {
-    if (!this.isConfigured()) return null;
-    const digits = phone.replace(/^\+/, '');
-    const hit = this.contactCache.get(digits);
-    if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.sessionId;
+  async sessionForContact(contact: string): Promise<string | null> {
+    const route = await this.routeForContact(contact);
+    return route?.provider === 'openwa' ? route.sessionId : null;
+  }
+
+  /**
+   * The number this contact last talked to: an OpenWA clinic session, or the
+   * legacy provider's number. Null when they have no conversation with us, in
+   * which case nothing may be sent (clinic-only sending).
+   *
+   * `contact` is a phone (+254…/254…) or a privacy id (…@lid), matching the
+   * archive's contactId.
+   */
+  async routeForContact(contact: string): Promise<ContactRoute | null> {
+    const key = contactKey(contact);
+    if (!key) return null;
+    const hit = this.contactCache.get(key);
+    if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.route;
     const thread = await this.prisma.botChatThread.findFirst({
-      where: { contactId: digits, instanceId: { not: null } },
+      where: { contactId: key, instanceId: { not: null } },
       orderBy: { lastMessageAt: 'desc' },
       select: { instance: { select: { provider: true, providerId: true } } },
     });
-    const sessionId =
-      thread?.instance?.provider === OPENWA_PROVIDER
-        ? sessionIdFromProviderId(thread.instance.providerId)
-        : null;
-    this.cacheContact(digits, sessionId);
-    return sessionId;
+    let route: ContactRoute | null = null;
+    if (thread?.instance?.provider === OPENWA_PROVIDER) {
+      const sessionId = sessionIdFromProviderId(thread.instance.providerId);
+      route = sessionId ? { provider: 'openwa', sessionId } : null;
+    } else if (thread?.instance) {
+      route = { provider: 'legacy' };
+    }
+    this.cacheContact(key, route);
+    return route;
   }
 
   /** A new inbound message re-points the contact at the session it used. */
-  rememberContactSession(phone: string, sessionId: string): void {
-    this.cacheContact(phone.replace(/^\+/, ''), sessionId);
+  rememberContactSession(contact: string, sessionId: string): void {
+    this.cacheContact(contactKey(contact), { provider: 'openwa', sessionId });
   }
 
-  private cacheContact(digits: string, sessionId: string | null): void {
-    this.contactCache.delete(digits);
-    this.contactCache.set(digits, { at: Date.now(), sessionId });
+  private cacheContact(key: string, route: ContactRoute | null): void {
+    if (!key) return;
+    this.contactCache.delete(key);
+    this.contactCache.set(key, { at: Date.now(), route });
     if (this.contactCache.size > 10_000) {
       const oldest = this.contactCache.keys().next();
       if (!oldest.done) this.contactCache.delete(oldest.value);
@@ -164,8 +195,7 @@ export class OpenWaApiClient implements IWhatsappClient {
 
   async sendTextMessage(to: string, body: string): Promise<void> {
     const sessionId = await this.sessionFor(to);
-    if (!sessionId)
-      throw new Error('No OpenWA session is associated with this recipient');
+    if (!sessionId) throw new NoConversationChannelError();
     await this.sendTextFromSession(sessionId, to, body);
   }
 
@@ -174,13 +204,16 @@ export class OpenWaApiClient implements IWhatsappClient {
     to: string,
     body: string,
   ): Promise<void> {
-    const digits = to.replace(/^\+/, '');
-    if (!/^[1-9]\d{6,14}$/.test(digits))
-      throw new Error('Invalid OpenWA recipient');
+    // A privacy-id contact is answered on the privacy id itself.
+    const key = contactKey(to);
+    let chatId: string;
+    if (LID_RE.test(key)) chatId = key;
+    else if (/^[1-9]\d{6,14}$/.test(key)) chatId = key + '@c.us';
+    else throw new Error('Invalid OpenWA recipient');
     await this.call(sessionId, {
       method: 'POST',
       path: '/messages/send-text',
-      data: { chatId: digits + '@c.us', text: body, linkPreview: false },
+      data: { chatId, text: body, linkPreview: false },
       action: 'send a reply',
     });
   }

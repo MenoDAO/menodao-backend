@@ -322,7 +322,7 @@ export class RenewalReminderService {
    * Throws NotFoundException (HTTP 404) if no active subscription is found.
    */
   async triggerMemberReminder(memberId: string): Promise<{
-    phoneNumber: string;
+    phoneNumber: string | null;
     templateKey: string;
   }> {
     const subscription = await this.prisma.subscription.findFirst({

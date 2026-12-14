@@ -59,12 +59,18 @@ export async function normalizeOpenWaEvent(
   const directPhone = /^([1-9]\d{6,14})@(?:c\.us|s\.whatsapp\.net)$/.exec(
     data.from,
   )?.[1];
-  const phone =
+  const lid = /^\d+@lid$/.test(data.from) ? data.from.toLowerCase() : undefined;
+  const resolved =
     directPhone ??
-    (/^\d+@lid$/.test(data.from)
-      ? (data.senderPhone ?? (await resolvePhone(data.from)))
-      : undefined);
-  if (typeof phone !== 'string' || !/^[1-9]\d{6,14}$/.test(phone)) return null;
+    (lid ? (data.senderPhone ?? (await resolvePhone(lid))) : undefined);
+  const phone =
+    typeof resolved === 'string' && /^[1-9]\d{6,14}$/.test(resolved)
+      ? resolved
+      : undefined;
+  // A privacy id whose number WhatsApp does not reveal is still a patient:
+  // keep the message, keyed on the LID, and reply to the LID.
+  const contact = phone ?? lid;
+  if (!contact) return null;
 
   const body = typeof data.body === 'string' ? data.body : '';
   const mediaKind = data.type === 'voice' ? 'audio' : data.type;
@@ -78,7 +84,7 @@ export async function normalizeOpenWaEvent(
     event: 'message_received',
     instanceId: 'openwa:' + sessionId,
     data: {
-      from: phone + '@c.us',
+      from: phone ? phone + '@c.us' : contact,
       id: 'openwa:' + sessionId + ':' + data.id,
       timestamp: typeof data.timestamp === 'number' ? data.timestamp : 0,
       message: isMedia
@@ -96,5 +102,12 @@ export async function normalizeOpenWaEvent(
         : { conversation: body },
     },
   };
-  return { payload, phone, chatId: data.from, messageId: data.id, filename };
+  return {
+    payload,
+    /** International digits, or "<id>@lid" when the number is unknown. */
+    phone: contact,
+    chatId: data.from,
+    messageId: data.id,
+    filename,
+  };
 }
