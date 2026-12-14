@@ -5,6 +5,7 @@ import { AssemblyAI } from 'assemblyai';
 export interface TranscriptionResult {
   text: string;
   languageCode?: string;
+  languageConfidence?: number;
   confidence?: number;
   duration?: number;
   words?: Array<{
@@ -202,6 +203,7 @@ export class AssemblyAiService {
       return {
         text: transcript.text || '',
         languageCode: transcript.language_code || undefined,
+        languageConfidence: transcript.language_confidence ?? undefined,
         confidence: transcript.confidence ?? undefined,
         duration: transcript.audio_duration || undefined,
         words: transcript.words?.map((w) => ({

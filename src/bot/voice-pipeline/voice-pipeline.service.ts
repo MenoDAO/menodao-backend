@@ -148,13 +148,26 @@ export class VoicePipelineService {
           ? words.reduce((sum, word) => sum + word.confidence, 0) / words.length
           : undefined);
       const unclearWords = words.filter((word) => word.confidence < 0.5).length;
+      const unclearShare = words.length ? unclearWords / words.length : 0;
+      // Universal-2 scored usable Swahili voice notes lower than the English
+      // model in production. Apply the lower floor only when language detection
+      // and word-level scores independently support the transcript.
+      const supportedSwahiliTranscript =
+        sttResult.languageCode === 'sw' &&
+        (sttResult.languageConfidence ?? 0) >= 0.75 &&
+        words.length >= 8 &&
+        unclearShare <= 0.2;
+      const confidenceFloor = supportedSwahiliTranscript ? 0.69 : 0.75;
       if (
         !/[\p{L}\p{N}]/u.test(transcript) ||
         confidence === undefined ||
         !Number.isFinite(confidence) ||
-        confidence < 0.75 ||
-        (words.length > 0 && unclearWords / words.length >= 0.25)
+        confidence < confidenceFloor ||
+        unclearShare >= 0.25
       ) {
+        this.logger.warn(
+          `Voice transcription rejected [${sessionUuid}] (confidence=${confidence ?? 'missing'}, floor=${confidenceFloor}, words=${words.length}, lowConfidenceWords=${unclearWords})`,
+        );
         return {
           intakeUuid: sessionUuid,
           senderPhone,
@@ -163,7 +176,7 @@ export class VoicePipelineService {
           intentConfidence: confidence ?? 0,
           transcript: '',
           patientMessage:
-            replyLanguage(languageHint || language) === 'sw'
+            replyLanguage(language) === 'sw'
               ? 'Samahani, sikupata ujumbe wako vizuri. Unaweza kuandika au kutuma ujumbe mwingine wa sauti ulio wazi zaidi?'
               : 'I couldn’t make out your voice note clearly. Could you type what you wanted to tell me, or send a clearer recording?',
           status: 'failed',
