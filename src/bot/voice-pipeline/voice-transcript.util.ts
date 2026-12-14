@@ -56,3 +56,31 @@ export function normalizeVoiceTranscript(input: string): string {
 
   return text;
 }
+
+/** AssemblyAI word timestamps are in milliseconds. Locate a short unclear
+ * section only when the timestamps provide enough evidence to point to it. */
+export function unclearVoiceSection(
+  words: ReadonlyArray<{ start: number; end: number; confidence: number }>,
+): string | undefined {
+  const uncertain = words.filter((word) => word.confidence < 0.65);
+  if (
+    !uncertain.length ||
+    uncertain.some(
+      ({ start, end }) =>
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start < 0 ||
+        end <= start,
+    )
+  ) {
+    return undefined;
+  }
+
+  const start = Math.min(...uncertain.map((word) => word.start));
+  const end = Math.max(...uncertain.map((word) => word.end));
+  if (end - start > 6_000) return undefined;
+
+  const timestamp = (seconds: number) =>
+    `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  return `${timestamp(Math.floor(start / 1000))}–${timestamp(Math.ceil(end / 1000))}`;
+}

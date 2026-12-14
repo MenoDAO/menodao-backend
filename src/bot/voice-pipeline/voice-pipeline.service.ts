@@ -7,7 +7,7 @@ import { AssemblyAiService } from '../assemblyai/assemblyai.service';
 import type { ILlmProvider } from '../ai/interfaces/llm-provider.interface';
 import { LLM_PROVIDER } from '../ai/interfaces/llm-provider.interface';
 import { randomUUID } from 'crypto';
-import { normalizeVoiceTranscript } from './voice-transcript.util';
+import { normalizeVoiceTranscript, unclearVoiceSection } from './voice-transcript.util';
 import {
   BookingService,
   bookingPaymentChoice,
@@ -158,15 +158,38 @@ export class VoicePipelineService {
         words.length >= 8 &&
         unclearShare <= 0.2;
       const confidenceFloor = supportedSwahiliTranscript ? 0.69 : 0.75;
+      const hasSpeech = /[\p{L}\p{N}]/u.test(transcript);
       if (
-        !/[\p{L}\p{N}]/u.test(transcript) ||
+        !hasSpeech ||
         confidence === undefined ||
         !Number.isFinite(confidence) ||
         confidence < confidenceFloor ||
         unclearShare >= 0.25
       ) {
+        const partial =
+          hasSpeech &&
+          confidence !== undefined &&
+          Number.isFinite(confidence) &&
+          confidence >= 0.6 &&
+          words.filter((word) => word.confidence >= 0.75).length >= 2;
+        const unclearSection = partial ? unclearVoiceSection(words) : undefined;
+        const swahili = replyLanguage(language) === 'sw';
+        let patientMessage = swahili
+          ? 'Sikupata ujumbe wako vizuri. Unaweza kuandika au kutuma ujumbe mwingine wa sauti?'
+          : 'I couldn’t confirm what you said. Could you type it or send a clearer recording?';
+        if (partial) {
+          if (unclearSection) {
+            patientMessage = swahili
+              ? `Nimepata sehemu ya ujumbe wako. Unaweza kurudia au kuandika ulichosema kati ya ${unclearSection}?`
+              : `I caught part of your message. Could you repeat or type what you said around ${unclearSection}?`;
+          } else {
+            patientMessage = swahili
+              ? 'Nimepata sehemu ya ujumbe wako. Unaweza kurudia au kuandika jambo kuu ambalo ungependa nikusaidie?'
+              : 'I caught part of your message. Could you repeat or type the main thing you’d like help with?';
+          }
+        }
         this.logger.warn(
-          `Voice transcription rejected [${sessionUuid}] (confidence=${confidence ?? 'missing'}, floor=${confidenceFloor}, words=${words.length}, lowConfidenceWords=${unclearWords})`,
+          `Voice transcription needs clarification [${sessionUuid}] (partial=${partial}, localized=${Boolean(unclearSection)}, confidence=${confidence ?? 'missing'}, floor=${confidenceFloor}, words=${words.length}, lowConfidenceWords=${unclearWords})`,
         );
         return {
           intakeUuid: sessionUuid,
@@ -175,12 +198,9 @@ export class VoicePipelineService {
           intent: 'GENERAL_CONVERSATION',
           intentConfidence: confidence ?? 0,
           transcript: '',
-          patientMessage:
-            replyLanguage(language) === 'sw'
-              ? 'Samahani, sikupata ujumbe wako vizuri. Unaweza kuandika au kutuma ujumbe mwingine wa sauti ulio wazi zaidi?'
-              : 'I couldn’t make out your voice note clearly. Could you type what you wanted to tell me, or send a clearer recording?',
+          patientMessage,
           status: 'failed',
-          error: 'LOW_CONFIDENCE_TRANSCRIPTION',
+          error: partial ? 'PARTIAL_TRANSCRIPTION' : 'LOW_CONFIDENCE_TRANSCRIPTION',
         };
       }
 
