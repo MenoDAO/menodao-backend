@@ -3,11 +3,14 @@ import {
   Controller,
   Get,
   Header,
+  Headers,
+  ForbiddenException,
   Param,
   Post,
   Req,
   StreamableFile,
 } from '@nestjs/common';
+import { CaptchaService } from '../captcha/captcha.service';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { FoundationSiteService } from './foundation-site.service';
@@ -19,6 +22,7 @@ import { SubmitFoundationInquiryDto } from './submit-inquiry.dto';
 export class FoundationPublicController {
   constructor(
     private foundationSite: FoundationSiteService,
+    private captcha: CaptchaService,
     private inquiries: FoundationInquiriesService,
   ) {}
 
@@ -46,7 +50,13 @@ export class FoundationPublicController {
   @Post('inquiries')
   @Header('Access-Control-Allow-Origin', '*')
   @ApiOperation({ summary: 'Submit a Foundation website intake form' })
-  submitInquiry(@Body() body: SubmitFoundationInquiryDto) {
+  async submitInquiry(
+    @Body() body: SubmitFoundationInquiryDto,
+    @Headers('x-foundation-turnstile') token?: string,
+  ) {
+    if (!(await this.captcha.verify(token, undefined, body.formId))) {
+      throw new ForbiddenException('Please complete verification again.');
+    }
     return this.inquiries.create(body.formId, body.fields || {});
   }
 
