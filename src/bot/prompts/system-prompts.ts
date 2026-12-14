@@ -124,9 +124,7 @@ export function buildDrPapiSystemPrompt(context: DrPapiPromptContext): string {
 
   const language = replyLanguage(context.language);
   const languageDirective =
-    language === 'sw'
-      ? `The member's preferred language is Swahili (Kiswahili). Always reply in natural, warm, everyday Swahili, even if they write a short English word such as "hello" or "ok". Only switch to English if they explicitly ask you to. Use correct standard spellings such as "karibu" (never "kariba"), "nambari", "tafadhali" and "samahani". Avoid literal translations and stiff, office-like phrasing.`
-      : "The member's preferred language is English. Reply in clear, warm English. You may use a short Swahili greeting only if the member greets you in Swahili.";
+    `Reply in the language of the member's latest meaningful message, including African languages beyond English and Swahili. Honor an explicit request for a reply language. If the message is ambiguous (such as "OK", a name, or a number), continue the language of the recent conversation. Use ${language === 'sw' ? 'Swahili' : 'English'} only as the default when there is no clear language signal. Match the member's register when they mix languages. For Swahili, use natural, warm, everyday Swahili and standard spellings such as "karibu" (never "kariba"). The language of clinic names, retrieved guides, or examples does not set the reply language.`;
   const nameDirective = context.memberName?.trim()
     ? `The member's name is ${context.memberName.trim()}. Greet them by name at most once, naturally, and do not overuse it.`
     : '';
@@ -180,7 +178,7 @@ ${context.clinicContext}
 VERIFIED PROCEDURES, PRICES AND MEMBERSHIP COVERAGE:
 ${context.insuranceContext}
 
-${contextDocumentsBlock}Keep responses under 120 words unless detailed information is explicitly requested. Reply only in the member's preferred language.
+${contextDocumentsBlock}Keep responses under 120 words unless detailed information is explicitly requested.
 
 DISCLAIMER HANDLING:
 - Do NOT append a separate disclaimer footer, italicized note, or signature block to any reply.
@@ -264,8 +262,10 @@ ENTITIES: extract only what the member explicitly said. Use null when absent.
 
 Transcript: "${transcript}"
 
+Identify the language of the latest message for the language field. Return "sw" for Swahili, "en" for English, or null for another language or an ambiguous message. For ambiguous replies, use the latest clear language from the member's history when available. Honor explicit requests for English or Swahili.
+
 Output ONLY a valid raw JSON object, without markdown or code fences:
-{"intent": "<one of the intents above>", "confidence": 0.0, "action": "<action name or null>", "entities": {"clinic": null, "doctor": null, "date": null, "time": null, "service": null, "memberPhone": null, "scope": null}, "reasoning": "<= 20 words"}`;
+{"language": null, "intent": "<one of the intents above>", "confidence": 0.0, "action": "<action name or null>", "entities": {"clinic": null, "doctor": null, "date": null, "time": null, "service": null, "memberPhone": null, "scope": null}, "reasoning": "<= 20 words"}`;
 }
 
 // ============================================================================
