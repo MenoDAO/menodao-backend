@@ -68,4 +68,30 @@ describe('CaptchaService', () => {
 
     await expect(service.verify(undefined)).resolves.toBe(false);
   });
+
+  it.each([
+    ['drpapifoundation.org', 'form-school-intake', true, true],
+    ['www.drpapifoundation.org', 'form-school-intake', true, true],
+    ['menodao.org', 'form-school-intake', true, false],
+    ['drpapifoundation.org', 'form-general-contact', true, false],
+    ['drpapifoundation.org', 'form-school-intake', false, false],
+  ] as const)(
+    'validates Foundation hostname %s, action %s and success %s',
+    async (hostname, action, success, expected) => {
+      configService.get.mockReturnValue('configured');
+      httpService.post.mockReturnValue(
+        of({ data: { success, action, hostname } }),
+      );
+      await expect(
+        service.verify('test', undefined, 'form-school-intake'),
+      ).resolves.toBe(expected);
+    },
+  );
+
+  it('fails closed on missing configuration for Foundation forms', async () => {
+    await expect(
+      service.verify('test', undefined, 'form-school-intake'),
+    ).resolves.toBe(false);
+    expect(httpService.post).not.toHaveBeenCalled();
+  });
 });

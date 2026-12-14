@@ -292,8 +292,8 @@ export class VoicePipelineService {
     }
     const userId = member.id;
     const e164 = member.phoneNumber;
-    const language = replyLanguage(
-      member.preferredLanguage || detectedLanguage,
+    const fallbackLanguage = replyLanguage(
+      detectedLanguage || member.preferredLanguage,
     );
     const memberName = member.fullName?.trim() || null;
 
@@ -352,7 +352,7 @@ export class VoicePipelineService {
         userId,
         sessionUuid,
         detectedLanguage,
-        language,
+        fallbackLanguage,
         memberName,
       );
     }
@@ -368,6 +368,8 @@ export class VoicePipelineService {
       /\b(?:would you like|shall i|do you want|can i help you)\b[^.!?]*\b(?:book|schedule|arrange)\b[^.!?]*\b(?:visit|appointment|consultation)\b/i.test(
         recentReply.content,
       );
+    const language = classification.language ?? fallbackLanguage;
+
     if (
       !hasActiveDraft &&
       !offeredBooking &&
@@ -1014,7 +1016,11 @@ export class VoicePipelineService {
         typeof parsed.reasoning === 'string'
           ? parsed.reasoning.slice(0, 200)
           : undefined;
-      const classification = {
+      const language = parsed.language === 'sw' || parsed.language === 'en'
+        ? parsed.language
+        : undefined;
+      const classification: IntentClassification = {
+        language,
         intent,
         confidence,
         action,
