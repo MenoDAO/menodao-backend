@@ -20,6 +20,10 @@ import { BotChatModule } from '../bot/chat/bot-chat.module';
 import { WhatsappClientsModule } from '../bot/whatsapp-clients/whatsapp-clients.module';
 import { AdminWhatsappController } from './whatsapp/whatsapp-instance.controller';
 import { AdminWhatsappService } from './whatsapp/whatsapp-instance.service';
+import { AdminOpenWaController } from './whatsapp/openwa-session.controller';
+import { OpenWaSessionService } from './whatsapp/openwa-session.service';
+import { ClinicWhatsappController } from './whatsapp/clinic-whatsapp.controller';
+import { StaffModule } from '../staff/staff.module';
 import { AdminBotChatController } from './whatsapp/bot-chat.controller';
 import { AdminUsersController } from './admin-users.controller';
 import { CapabilityGuard } from './guards/capabilities.guard';
@@ -44,6 +48,7 @@ import { VoucherController } from './voucher.controller';
     CalendarModule,
     FieldDataModule,
     VoucherModule,
+    StaffModule,
   ],
   controllers: [
     AdminController,
@@ -53,6 +58,8 @@ import { VoucherController } from './voucher.controller';
     PaymentsController,
     AdminBrandContextController,
     AdminWhatsappController,
+    AdminOpenWaController,
+    ClinicWhatsappController,
     AdminBotChatController,
     AdminBookingController,
     AdminCalendarController,
@@ -67,6 +74,7 @@ import { VoucherController } from './voucher.controller';
     RolesGuard,
     CapabilityGuard,
     AdminWhatsappService,
+    OpenWaSessionService,
   ],
   exports: [AdminService, AuditLogService, AdminAuthGuard],
 })

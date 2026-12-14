@@ -43,7 +43,18 @@ export class SmsService {
    * Send SMS via TextSMS.co.ke provider
    * API docs: https://textsms.co.ke
    */
-  async sendSms(phoneNumber: string, message: string): Promise<SMSResult> {
+  async sendSms(
+    phoneNumber: string | null | undefined,
+    message: string,
+  ): Promise<SMSResult> {
+    // WhatsApp privacy-ID contacts have no phone number until they share one.
+    // Never guess a recipient: report the send as not attempted.
+    if (!phoneNumber?.trim()) {
+      this.logger.warn(
+        'SMS skipped: the member has no phone number on record.',
+      );
+      return { success: false, error: 'NO_PHONE_NUMBER' };
+    }
     const providerUrl = this.configService.get<string>('SMS_PROVIDER_URL');
     const apiKey = this.configService.get<string>('SMS_PROVIDER_API_KEY');
     const partnerId = this.configService.get<string>('SMS_PROVIDER_PARTNER_ID');
@@ -291,7 +302,7 @@ export class SmsService {
    * Send OTP code via SMS — uses member's preferred language if provided
    */
   async sendOtp(
-    phoneNumber: string,
+    phoneNumber: string | null | undefined,
     code: string,
     preferredLanguage?: string | null,
   ): Promise<SMSResult> {
@@ -353,7 +364,7 @@ export class SmsService {
    * Send claim status update SMS
    */
   async sendClaimUpdate(
-    phoneNumber: string,
+    phoneNumber: string | null | undefined,
     status: string,
     claimType: string,
     preferredLanguage?: string | null,

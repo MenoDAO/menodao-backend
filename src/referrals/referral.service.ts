@@ -511,7 +511,9 @@ export class ReferralService {
       id: r.id,
       firstName: r.fullName
         ? r.fullName.trim().split(/\s+/)[0]
-        : `***${r.phoneNumber.slice(-4)}`,
+        : r.phoneNumber
+          ? `***${r.phoneNumber.slice(-4)}`
+          : 'Member',
       registrationDate: r.createdAt,
       firstPaymentCleared: r.firstPaymentCleared,
     }));
@@ -756,6 +758,13 @@ export class ReferralService {
       throw new NotFoundException(`Withdrawal ${withdrawalId} not found`);
     }
 
+    const payoutPhone = withdrawal.champion.phoneNumber;
+    if (!payoutPhone) {
+      throw new BadRequestException(
+        'A verified phone number is required before a withdrawal can be paid.',
+      );
+    }
+
     const txRef = `CHAMP_WITHDRAW_${Date.now()}_${withdrawalId.slice(0, 8)}`;
 
     this.logger.log(
@@ -765,7 +774,7 @@ export class ReferralService {
 
     try {
       const result = await this.sasapay.sendMoney(
-        withdrawal.champion.phoneNumber,
+        payoutPhone,
         withdrawal.amount,
         txRef,
         `MenoDAO Champion Commission Withdrawal - ${txRef}`,

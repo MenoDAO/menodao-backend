@@ -11,7 +11,7 @@ datasource db {
 // Member/User model
 model Member {
   id             String   @id @default(uuid())
-  phoneNumber    String   @unique
+  phoneNumber    String?  @unique // null for WhatsApp privacy-ID (LID) contacts until they share a number
   fullName       String?
   location       String?
   walletAddress  String?  @unique
@@ -783,6 +783,7 @@ model Clinic {
   @@index([status])
   @@index([subCounty])
   @@index([parentClinicId])
+  whatsappInstance BotWhatsappInstance?
 }
 
 // Clinic payment configuration for disbursals
@@ -1523,7 +1524,14 @@ model BotWhatsappInstance {
   /// AES-256-GCM ciphertext (v1.iv.tag.ciphertext). Never the plain key.
   apiKeyCipher    String?   @db.Text
   webhookUrl      String?
-  /// Exactly one instance per environment sends bot messages.
+  /// OpenWA only: base URL of the gateway shard that holds this session.
+  /// Null falls back to OPENWA_API_URL.
+  gatewayUrl      String?
+  /// OpenWA only: the clinic that owns this number. One clinic, one number.
+  clinicId        String?   @unique
+  clinic          Clinic?   @relation(fields: [clinicId], references: [id], onDelete: SetNull)
+  /// FlareSend: exactly one instance per environment sends bot messages.
+  /// OpenWA sessions reply from their own session and ignore this flag.
   isActive        Boolean   @default(false)
   lastCheckedAt   DateTime?
   lastConnectedAt DateTime?
@@ -1534,6 +1542,7 @@ model BotWhatsappInstance {
 
   @@unique([provider, providerId])
   @@index([isActive])
+  @@index([provider, gatewayUrl])
 }
 
 /// One conversation with one WhatsApp contact on one instance.

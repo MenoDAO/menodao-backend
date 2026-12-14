@@ -36,7 +36,7 @@ export interface SearchMemberResult {
   active?: boolean;
   member?: {
     id: string;
-    phoneNumber: string;
+    phoneNumber: string | null;
     fullName: string | null;
     tier?: PackageTier;
   };
@@ -62,7 +62,7 @@ interface VisitWithMember {
   member: {
     id: string;
     fullName: string | null;
-    phoneNumber: string;
+    phoneNumber: string | null;
     subscription: {
       tier: PackageTier;
       isActive: boolean;
@@ -806,7 +806,9 @@ export class VisitsService {
     }
 
     // Mask phone number for privacy (show last 4 digits only)
-    const maskedPhone = '****' + member.phoneNumber.slice(-4);
+    const maskedPhone = member.phoneNumber
+      ? '****' + member.phoneNumber.slice(-4)
+      : 'not shared';
 
     // Format visits with privacy controls
     const formattedVisits = visits.map((visit) => {

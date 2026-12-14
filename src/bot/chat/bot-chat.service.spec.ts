@@ -247,3 +247,49 @@ describe('BotChatService', () => {
     });
   });
 });
+
+describe('BotChatService instance lookup', () => {
+  it('files an OpenWA message under its openwa instance, not FlareSend', async () => {
+    const prisma = buildPrisma();
+    prisma.botChatThread.create.mockResolvedValue({
+      id: 'thread-1',
+      contactId: '254713278107',
+      status: 'OPEN',
+      memberId: null,
+      contactName: null,
+    });
+    await buildService(prisma).recordInbound({
+      contactId: '254713278107',
+      content: 'hello',
+      providerMessageId: 'openwa:s1:m1',
+      instanceProviderId: 'openwa:s1',
+    });
+    expect(prisma.botWhatsappInstance.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { provider: 'openwa', providerId: 'openwa:s1' },
+      }),
+    );
+  });
+
+  it('keeps FlareSend instance ids on the flaresend provider', async () => {
+    const prisma = buildPrisma();
+    prisma.botChatThread.create.mockResolvedValue({
+      id: 'thread-1',
+      contactId: '254713278107',
+      status: 'OPEN',
+      memberId: null,
+      contactName: null,
+    });
+    await buildService(prisma).recordInbound({
+      contactId: '254713278107',
+      content: 'hello',
+      providerMessageId: 'm1',
+      instanceProviderId: 'fs-instance',
+    });
+    expect(prisma.botWhatsappInstance.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { provider: 'flaresend', providerId: 'fs-instance' },
+      }),
+    );
+  });
+});

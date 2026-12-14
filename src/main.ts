@@ -3,6 +3,7 @@ import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import * as express from 'express';
 import { AppModule } from './app.module';
+import { useOpenWaWebhookBodyParser } from './openwa-body-parser';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -64,6 +65,9 @@ async function bootstrap() {
       next();
     });
   });
+
+  // OpenWA signs the exact request bytes; see openwa-body-parser.ts.
+  useOpenWaWebhookBodyParser(app);
 
   await app.listen(port);
   console.log(`🚀 MenoDAO API running on http://localhost:${port}`);

@@ -10,10 +10,14 @@ import { PrismaService } from '../../prisma/prisma.service';
  * - normalize to E.164 (+254…) for Member.phoneNumber lookups,
  * - if Member exists by phone → stamp whatsappId + whatsappLinkedAt,
  * - otherwise create a minimal Member (unverified) so history/leads have a FK.
+ * - a sender WhatsApp only shows by privacy id (LID) with no phone number gets
+ *   a Member keyed on that LID and no phone; the number is added later, when a
+ *   flow actually needs it (booking, payment, OTP).
  */
 export interface ResolvedBotMember {
   id: string;
-  phoneNumber: string;
+  /** Null for a privacy-id (LID) contact who has not shared a number yet. */
+  phoneNumber: string | null;
   whatsappId: string | null;
   isVerified: boolean;
   preferredLanguage: string | null;
@@ -60,17 +64,25 @@ export class BotIdentityService {
     whatsappId?: string | null;
     contactName?: string | null;
   }): Promise<ResolvedBotMember | null> {
-    const fallbackE164 = params.phoneDigitsFallback
-      ? this.normalizeToE164(params.phoneDigitsFallback)
-      : '';
+    // A privacy id is never a phone number: "123@lid" must not become "+123".
+    const fallbackE164 =
+      params.phoneDigitsFallback &&
+      !this.isLid(params.phoneDigitsFallback.toLowerCase())
+        ? this.normalizeToE164(params.phoneDigitsFallback)
+        : '';
     const wid = params.whatsappId ?? fallbackE164 ?? '';
 
-    if (wid && !this.isLid(wid)) {
+    if (wid) {
       const byWid = await this.prisma.member.findUnique({
         where: { whatsappId: wid },
         select: MEMBER_SELECT,
       });
       if (byWid) return byWid;
+    }
+
+    if (fallbackE164 && wid && this.isLid(wid)) {
+      const attached = await this.attachPhoneToLidStub(wid, fallbackE164);
+      if (attached) return attached;
     }
 
     if (fallbackE164) {
@@ -130,10 +142,138 @@ export class BotIdentityService {
       }
     }
 
-    if (wid && this.isLid(wid)) {
-      this.logger.warn('Ignoring unlinked WhatsApp LID (no phone fallback).');
-    }
+    if (wid && this.isLid(wid)) return this.createLidStub(wid);
     return null;
+  }
+
+  /**
+   * A privacy-id sender whose number we cannot see: keep them as an
+   * unverified Member keyed on the LID so they are answered, archived and
+   * counted, instead of silently dropped.
+   */
+  private async createLidStub(lid: string): Promise<ResolvedBotMember | null> {
+    try {
+      const created = await this.prisma.member.create({
+        data: {
+          phoneNumber: null,
+          whatsappId: lid,
+          whatsappLinkedAt: new Date(),
+          isVerified: false,
+          preferredLanguage: null,
+        },
+        select: MEMBER_SELECT,
+      });
+      this.logger.log(
+        'Created bot-stub Member for a WhatsApp privacy id (no phone yet).',
+      );
+      return created;
+    } catch {
+      // Two deliveries raced: the other one created it.
+      return this.prisma.member.findUnique({
+        where: { whatsappId: lid },
+        select: MEMBER_SELECT,
+      });
+    }
+  }
+
+  /**
+   * WhatsApp revealed the number behind a LID we already keep. Add it to that
+   * Member when nobody else owns the number; never merge two Members here.
+   */
+  private async attachPhoneToLidStub(
+    lid: string,
+    e164: string,
+  ): Promise<ResolvedBotMember | null> {
+    const stub = await this.prisma.member.findUnique({
+      where: { whatsappId: lid },
+      select: MEMBER_SELECT,
+    });
+    if (!stub) return null;
+    if (stub.phoneNumber) return stub;
+    const owner = await this.prisma.member.findUnique({
+      where: { phoneNumber: e164 },
+      select: { id: true },
+    });
+    if (owner) return null;
+    return this.prisma.member.update({
+      where: { id: stub.id },
+      data: { phoneNumber: e164 },
+      select: MEMBER_SELECT,
+    });
+  }
+
+  /**
+   * Adds a number the contact typed to their Member, only after the SMS code
+   * sent to that number was entered (the caller proves possession first).
+   *
+   * - No one owns the number: it is added to this Member.
+   * - An existing Member owns it (the person already signed up on the web or
+   *   at a clinic): the privacy id moves to that Member and this chat's threads
+   *   follow, so they keep one record. Their existing data is never copied to
+   *   or exposed through the stub.
+   * - The owner is already linked to a different privacy id: refused.
+   */
+  async linkVerifiedPhone(
+    memberId: string,
+    phone: string,
+  ): Promise<
+    | { result: 'added' | 'linked_existing'; memberId: string }
+    | { result: 'already_set' | 'invalid' | 'conflict' }
+  > {
+    const e164 = this.normalizeToE164(phone);
+    if (!/^\+[1-9]\d{6,14}$/.test(e164)) return { result: 'invalid' };
+    const member = await this.prisma.member.findUnique({
+      where: { id: memberId },
+      select: { id: true, phoneNumber: true, whatsappId: true },
+    });
+    if (!member) return { result: 'invalid' };
+    if (member.phoneNumber) return { result: 'already_set' };
+    const owner =
+      (await this.prisma.member.findUnique({
+        where: { phoneNumber: e164 },
+        select: MEMBER_SELECT,
+      })) ?? (await this.findByPhoneSuffix(e164));
+    if (!owner || owner.id === memberId) {
+      await this.prisma.member.update({
+        where: { id: memberId },
+        data: { phoneNumber: e164 },
+      });
+      return { result: 'added', memberId };
+    }
+    const lid = member.whatsappId;
+    if (!lid || !this.isLid(lid)) return { result: 'conflict' };
+    if (
+      owner.whatsappId &&
+      this.isLid(owner.whatsappId) &&
+      owner.whatsappId !== lid
+    ) {
+      return { result: 'conflict' };
+    }
+    await this.prisma.$transaction([
+      this.prisma.member.update({
+        where: { id: memberId },
+        data: { whatsappId: null },
+      }),
+      this.prisma.member.update({
+        where: { id: owner.id },
+        data: { whatsappId: lid, whatsappLinkedAt: new Date() },
+      }),
+      this.prisma.botChatThread.updateMany({
+        where: { memberId },
+        data: { memberId: owner.id },
+      }),
+    ]);
+    this.logger.log(
+      `Linked a WhatsApp privacy id to existing member ${owner.id} after SMS verification.`,
+    );
+    return { result: 'linked_existing', memberId: owner.id };
+  }
+
+  /** Where to reach a contact on WhatsApp: their number, else their privacy id. */
+  replyAddress(
+    member: Pick<ResolvedBotMember, 'phoneNumber' | 'whatsappId'>,
+  ): string | null {
+    return member.phoneNumber ?? member.whatsappId ?? null;
   }
 
   /**

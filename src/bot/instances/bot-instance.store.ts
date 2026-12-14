@@ -15,6 +15,8 @@ export interface BotInstanceView {
   status: string;
   isActive: boolean;
   webhookUrl: string | null;
+  gatewayUrl: string | null;
+  clinicId: string | null;
   hasStoredKey: boolean;
   keyFingerprint: string | null;
   lastCheckedAt: Date | null;
@@ -66,6 +68,8 @@ export class BotInstanceStore {
       status: row.status,
       isActive: row.isActive,
       webhookUrl: row.webhookUrl,
+      gatewayUrl: row.gatewayUrl,
+      clinicId: row.clinicId,
       hasStoredKey: Boolean(row.apiKeyCipher),
       keyFingerprint,
       lastCheckedAt: row.lastCheckedAt,
@@ -75,8 +79,9 @@ export class BotInstanceStore {
     };
   }
 
-  async list(): Promise<BotWhatsappInstance[]> {
+  async list(provider?: string): Promise<BotWhatsappInstance[]> {
     return this.prisma.botWhatsappInstance.findMany({
+      ...(provider ? { where: { provider } } : {}),
       orderBy: [{ isActive: 'desc' }, { createdAt: 'asc' }],
     });
   }

@@ -1,7 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
-import { FlaresendApiClient } from '../bot/whatsapp-clients/flaresend-api.client';
+import { PATIENT_WHATSAPP_CLIENT } from '../bot/whatsapp-clients/routing-whatsapp.client';
+import { NoConversationChannelError } from '../bot/whatsapp-clients/openwa-context';
+import type { IWhatsappClient } from '../bot/whatsapp-clients/whatsapp-provider.interface';
 import { PrismaService } from '../prisma/prisma.service';
 
 type PaymentNoticeKind =
@@ -40,7 +42,8 @@ export class WhatsappPaymentNoticeService {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly whatsapp: FlaresendApiClient,
+    @Inject(PATIENT_WHATSAPP_CLIENT)
+    private readonly whatsapp: IWhatsappClient,
   ) {}
 
   async enqueue(
@@ -81,19 +84,24 @@ export class WhatsappPaymentNoticeService {
           where: { id: item.memberId },
           select: {
             phoneNumber: true,
+            whatsappId: true,
             preferredLanguage: true,
             whatsappUnsubscribedAt: true,
           },
         });
+        // The WhatsApp identity the patient writes from (phone or privacy
+        // id) picks the conversation, and with it the clinic number.
+        const to = member?.whatsappId ?? member?.phoneNumber;
         if (
           member &&
+          to &&
           !member.whatsappUnsubscribedAt &&
           !(await this.wasSuperseded(item))
         ) {
           const message = messages[item.kind as PaymentNoticeKind];
           if (message)
             await this.whatsapp.sendTextMessage(
-              member.phoneNumber,
+              to,
               message[member.preferredLanguage === 'sw' ? 1 : 0],
             );
         }
@@ -101,7 +109,16 @@ export class WhatsappPaymentNoticeService {
           where: { id: item.id },
           data: { finishedAt: new Date() },
         });
-      } catch {
+      } catch (error) {
+        if (error instanceof NoConversationChannelError) {
+          // Clinic-only sending: no conversation means no number may send
+          // this. Retrying cannot change that, so close the notice.
+          await this.prisma.whatsappPaymentNotice.update({
+            where: { id: item.id },
+            data: { finishedAt: new Date() },
+          });
+          continue;
+        }
         this.logger.warn('WhatsApp payment update could not be delivered.');
       }
     }
