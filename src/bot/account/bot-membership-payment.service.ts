@@ -357,11 +357,12 @@ export class BotMembershipPaymentService {
         (!subscription.endDate || subscription.endDate > new Date());
       return `${plan?.displayName ?? subscription.tier} is ${active ? 'active' : 'inactive'} with ${interval} billing.\n\nTo get a payment quote, type “pay membership”.`;
     }
-    const [, requestedTier, requestedFrequency] = request.split(':') as [
-      string,
-      PackageTier | undefined,
-      PaymentFrequency | undefined,
-    ];
+    const [, tierChoice, frequencyChoice] = request.split(':');
+    const joining = request.startsWith('MEMBERSHIP_JOIN:');
+    const requestedTier = joining ? (tierChoice as PackageTier) : undefined;
+    const requestedFrequency = joining
+      ? (frequencyChoice as PaymentFrequency)
+      : undefined;
     const frequency =
       requestedFrequency ??
       (request === 'MEMBERSHIP_PAY:ANNUAL'
