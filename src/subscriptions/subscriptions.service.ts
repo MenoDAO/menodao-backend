@@ -254,6 +254,7 @@ export class SubscriptionsService {
   async checkPaymentFrequencyRestriction(
     memberId: string,
     paymentFrequency: 'MONTHLY' | 'ANNUAL',
+    options?: { annualPaymentsOnly: boolean },
   ): Promise<void> {
     // Bypass restrictions in development environment for testing
     if (this.isDevEnvironment) {
@@ -268,6 +269,7 @@ export class SubscriptionsService {
       where: {
         memberId,
         status: 'COMPLETED',
+        ...(options?.annualPaymentsOnly ? { paymentFrequency: 'ANNUAL' } : {}),
       },
       orderBy: {
         updatedAt: 'desc',

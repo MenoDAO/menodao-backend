@@ -39,7 +39,7 @@ export class ContributionsService {
     isUpgrade?: boolean,
     newTier?: string,
     paymentFrequency?: PaymentFrequency,
-    expectedCharge?: { tier: PackageTier; amount: number },
+    expectedCharge?: { tier: PackageTier; amount: number; allowMonthlyToAnnual?: boolean },
     stkSource: 'WEB' | 'WHATSAPP' = 'WEB',
     botQuote?: { id: string; attempt: string },
   ) {
@@ -106,9 +106,14 @@ export class ContributionsService {
     );
 
     if (expectedCharge) {
+      const annualSwitch =
+        expectedCharge.allowMonthlyToAnnual &&
+        member.subscription.isActive &&
+        member.subscription.paymentFrequency === 'MONTHLY' &&
+        normalizedFrequency === 'ANNUAL';
       if (
         member.subscription.tier !== expectedCharge.tier ||
-        member.subscription.paymentFrequency !== normalizedFrequency ||
+        (!annualSwitch && member.subscription.paymentFrequency !== normalizedFrequency) ||
         actualAmount !== expectedCharge.amount
       ) {
         throw new BadRequestException('The membership quote has changed.');
@@ -116,6 +121,7 @@ export class ContributionsService {
       await this.subscriptionsService.checkPaymentFrequencyRestriction(
         memberId,
         normalizedFrequency,
+        annualSwitch ? { annualPaymentsOnly: true } : undefined,
       );
     }
 
