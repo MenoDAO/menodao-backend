@@ -21,7 +21,7 @@ export class AdminAuthGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
     const authHeader = request.headers.authorization;
-    const requestPath = request.url;
+    const requestPath = request.url.split('?')[0];
 
     console.log(`[AdminAuthGuard] Checking auth for: ${requestPath}`);
 
