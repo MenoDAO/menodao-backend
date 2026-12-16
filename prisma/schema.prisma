@@ -371,7 +371,7 @@ model AdminUser {
   id           String    @id @default(uuid())
   username     String    @unique
   passwordHash String
-  role         AdminRole @default(SUPER_ADMIN)
+  role         AdminRole @default(CUSTOMER_SERVICE)
   phoneNumber  String?   @unique
   isActive     Boolean   @default(true)
   // One-time invite/reset flow: the plaintext token is shown only once at
@@ -383,6 +383,8 @@ model AdminUser {
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
+  mailboxMemberships MailboxMembership[]
+  mailReads MailRead[]
   notifications Notification[]
   auditLogs     AuditLog[]
   webauthnCredentials WebAuthnCredential[]
@@ -1858,4 +1860,114 @@ model DoctorVisitNote {
   createdAt DateTime @default(now())
 
   @@index([visitId, createdAt])
+}
+
+model Mailbox {
+  id           String @id @default(uuid())
+  label        String
+  type         String
+  active       Boolean @default(false)
+  aliases      MailboxAlias[]
+  memberships  MailboxMembership[]
+  messages     MailMessage[]
+  destination  NotificationDestination?
+}
+
+model MailboxAlias {
+  id        String @id @default(uuid())
+  mailboxId String
+  canonical String @unique
+  address   String
+  active    Boolean @default(false)
+  isDefault Boolean @default(false)
+  mailbox   Mailbox @relation(fields: [mailboxId], references: [id])
+  @@index([mailboxId])
+}
+
+model MailboxMembership {
+  mailboxId String
+  adminId   String
+  canRead   Boolean @default(false)
+  canSend   Boolean @default(false)
+  mailbox   Mailbox @relation(fields: [mailboxId], references: [id])
+  admin     AdminUser @relation(fields: [adminId], references: [id])
+  @@id([mailboxId, adminId])
+  @@index([adminId])
+}
+
+model NotificationDestination {
+  mailboxId  String @id
+  address    String
+  verifiedAt DateTime?
+  enabled    Boolean @default(false)
+  mailbox    Mailbox @relation(fields: [mailboxId], references: [id])
+}
+
+model MailMessage {
+  id               String @id @default(uuid())
+  mailboxId        String
+  receiptId        String?
+  receiptMetadata  Json?
+  rfcMessageId     String?
+  threadId         String
+  direction        String
+  folder           String
+  receivedAt       DateTime
+  expiresAt        DateTime
+  sender           String
+  recipients       String[]
+  deliveryAliases  String[]
+  subject          String
+  replyTo          String?
+  rawKey           String
+  bodyKey          String
+  verdict          String
+  mailbox          Mailbox @relation(fields: [mailboxId], references: [id])
+  reads            MailRead[]
+  attachments      MailAttachment[]
+  outbox           MailOutbox[]
+  @@unique([mailboxId, receiptId])
+  @@index([mailboxId, folder, receivedAt, id])
+  @@index([mailboxId, threadId, receivedAt])
+  @@index([mailboxId, rfcMessageId])
+  @@index([expiresAt])
+  @@index([rawKey])
+}
+
+model MailRead {
+  messageId String
+  adminId   String
+  readAt    DateTime @default(now())
+  message   MailMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  admin     AdminUser @relation(fields: [adminId], references: [id])
+  @@id([messageId, adminId])
+}
+
+model MailAttachment {
+  id        String @id @default(uuid())
+  messageId String
+  name      String
+  mediaType String
+  bytes     Int
+  key       String?
+  scan      String
+  message   MailMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  @@index([messageId])
+}
+
+model MailOutbox {
+  id                 String @id
+  messageId          String
+  actorId            String?
+  kind               String
+  state              String @default("PENDING")
+  attempts           Int @default(0)
+  nextAttemptAt      DateTime @default(now())
+  providerMessageId  String?
+  deliveryOutcome    String?
+  destinationVerifiedAt DateTime?
+  message            MailMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  @@index([state, nextAttemptAt])
+  @@index([messageId])
+  @@index([providerMessageId])
 }
