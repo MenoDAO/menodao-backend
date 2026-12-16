@@ -84,6 +84,50 @@ describe('BotMembershipPaymentService', () => {
     );
   });
 
+  it('replaces an open monthly quote with the annual price and requires fresh confirmation', async () => {
+    const { service, prisma, subscriptions, contributions, quote } = build();
+    const monthlyQuote = {
+      ...quote,
+      scope: 'MEMBERSHIP_PAY|SILVER|MONTHLY|800|subscription|254712345678|A1B2C3',
+    };
+    prisma.subscription.findUnique.mockResolvedValue({
+      id: 'subscription',
+      tier: 'SILVER',
+      paymentFrequency: 'MONTHLY',
+      isActive: true,
+    });
+    prisma.botDataAccessSession.upsert.mockResolvedValue(monthlyQuote);
+    prisma.botDataAccessSession.updateMany.mockReset().mockResolvedValue({ count: 1 });
+
+    expect(service.detectRequest('Pay my membership for a year')).toBe('MEMBERSHIP_PAY:ANNUAL');
+    expect(service.detectRequest('annual silver')).toBe('MEMBERSHIP_JOIN:SILVER:ANNUAL');
+    const scope = service.planFollowUpScope('pay annually', 'MenoSilver (monthly) costs KES 800.\nQuote reference: A1B2C3');
+    expect(scope).toBe('MEMBERSHIP_JOIN:SILVER:ANNUAL');
+    const reply = await service.offer('member', scope!, 'verified', '+254711111111');
+    expect(reply).toContain('KES 8,000');
+    expect(reply).toContain('ending in 5678');
+    const update = prisma.botDataAccessSession.updateMany.mock.calls[0][0];
+    const code = update.data.scope.split('|').at(-1);
+    expect(update.where.scope).toBe(monthlyQuote.scope);
+    expect(update.data.scope).toBe(
+      `MEMBERSHIP_PAY:ANNUAL|SILVER|ANNUAL|8000|subscription|254712345678|${code}`,
+    );
+    prisma.botDataAccessSession.findFirst.mockResolvedValue({
+      ...monthlyQuote,
+      ...update.data,
+    });
+
+    await service.confirm('member', code === 'A1B2C3' ? 'D4E5F6' : 'A1B2C3');
+    expect(contributions.initiatePayment).not.toHaveBeenCalled();
+    await service.confirm('member', code);
+    expect(subscriptions.subscribe).not.toHaveBeenCalled();
+    expect(contributions.initiatePayment).toHaveBeenCalledWith(
+      'member', 8000, 'MPESA', '254712345678', false, undefined, 'ANNUAL',
+      { tier: 'SILVER', amount: 8000, allowMonthlyToAnnual: true },
+      'WHATSAPP', { id: quote.id, attempt: code },
+    );
+  });
+
   it('quotes a new Bronze monthly membership and initiates STK only after confirmation', async () => {
     const { service, prisma, subscriptions, contributions, quote } = build();
     const storedQuote = {

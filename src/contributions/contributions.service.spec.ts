@@ -43,10 +43,11 @@ describe('ContributionsService', () => {
   const mockSubscriptionsService = {
     getPackages: jest.fn().mockReturnValue([
       { tier: 'BRONZE', monthlyPrice: 350, actualCharge: 350 },
-      { tier: 'SILVER', monthlyPrice: 550, actualCharge: 550 },
+      { tier: 'SILVER', monthlyPrice: 550, actualCharge: 550, actualAnnualCharge: 6600 },
       { tier: 'GOLD', monthlyPrice: 700, actualCharge: 700 },
     ]),
     activateSubscription: jest.fn(),
+    checkPaymentFrequencyRestriction: jest.fn().mockResolvedValue(undefined),
   };
 
   beforeEach(async () => {
@@ -88,6 +89,36 @@ describe('ContributionsService', () => {
       await expect(
         service.initiatePayment('member-1', 500, 'MPESA'),
       ).rejects.toThrow('Please subscribe to a package first');
+    });
+
+    it('sends the configured annual STK amount for a verified monthly-to-annual quote', async () => {
+      mockPrismaService.member.findUnique.mockResolvedValue({
+        id: 'member-1',
+        phoneNumber: '+254712345678',
+        subscription: { tier: 'SILVER', paymentFrequency: 'MONTHLY', isActive: true },
+      });
+      mockPrismaService.contribution.create.mockResolvedValue({
+        id: 'contrib-annual', amount: 6600, status: 'PENDING',
+      });
+      mockPaymentService.initiateSTKPush.mockResolvedValue({ success: true });
+
+      await service.initiatePayment(
+        'member-1', 6600, 'MPESA', '254712345678', false, undefined, 'ANNUAL',
+        { tier: 'SILVER', amount: 6600, allowMonthlyToAnnual: true }, 'WHATSAPP',
+      );
+
+      expect(mockSubscriptionsService.checkPaymentFrequencyRestriction).toHaveBeenCalledWith(
+        'member-1', 'ANNUAL', { annualPaymentsOnly: true },
+      );
+      expect(mockPaymentService.initiateSTKPush).toHaveBeenCalledWith(
+        'member-1', '254712345678', 6600, 'contrib-annual', expect.any(String),
+      );
+      expect(mockPrismaService.contribution.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          paymentFrequency: 'ANNUAL',
+          metadata: expect.objectContaining({ paymentFrequency: 'ANNUAL', stkSource: 'WHATSAPP' }),
+        }),
+      });
     });
 
     it('should create pending contribution and initiate STK push', async () => {

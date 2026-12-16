@@ -21,6 +21,7 @@ export function paymentQuoteReference(reply: string | null) {
 export type MembershipPaymentScope =
   | 'MEMBERSHIP_STATUS'
   | 'MEMBERSHIP_PAY'
+  | 'MEMBERSHIP_PAY:ANNUAL'
   | `MEMBERSHIP_JOIN:${PackageTier}:${PaymentFrequency}`;
 
 export function isMembershipPaymentScope(
@@ -29,6 +30,7 @@ export function isMembershipPaymentScope(
   return (
     scope === 'MEMBERSHIP_STATUS' ||
     scope === 'MEMBERSHIP_PAY' ||
+    scope === 'MEMBERSHIP_PAY:ANNUAL' ||
     /^MEMBERSHIP_JOIN:(BRONZE|SILVER|GOLD):(MONTHLY|ANNUAL)$/.test(scope)
   );
 }
@@ -43,8 +45,15 @@ export class BotMembershipPaymentService {
     private readonly contributions: ContributionsService,
   ) {}
 
+  billingPeriodChoice(message: string): PaymentFrequency | undefined {
+    const text = message.trim().toLowerCase().replace(/[.!?]+$/, '');
+    if (/^(?:monthly|per month|kwa mwezi)$/.test(text)) return 'MONTHLY';
+    if (/^(?:(?:i(?:['’]d| would) like to |i want to )?pay )?(?:annual(?:ly)?|yearly|per year|for (?:a|one|1) year|kwa mwaka)$/.test(text)) return 'ANNUAL';
+  }
+
   isPlanFollowUp(message: string): boolean {
-    return /^(?:yes(?:[, ]+please)?|yeah|yep|sure|ok(?:ay)?|go ahead|ndiyo|sawa|monthly|yearly|annual)[.!]?$/i.test(
+    if (this.billingPeriodChoice(message)) return true;
+    return /^(?:yes(?:[, ]+please)?|yeah|yep|sure|ok(?:ay)?|go ahead|ndiyo|sawa)[.!]?$/i.test(
       message.trim(),
     );
   }
@@ -54,8 +63,8 @@ export class BotMembershipPaymentService {
     previousReply: string | null,
   ): MembershipPaymentScope | null {
     if (!previousReply || !this.isPlanFollowUp(message)) return null;
-    const choice = message.trim().toLowerCase().replace(/[.!]$/, '');
-    if (/^(?:monthly|yearly|annual)$/.test(choice)) {
+    const frequency = this.billingPeriodChoice(message);
+    if (frequency) {
       const tiers = new Set(
         [...previousReply.matchAll(/\b(?:meno)?(bronze|silver|gold)\b/gi)].map(
           (match) => match[1].toUpperCase(),
@@ -63,12 +72,13 @@ export class BotMembershipPaymentService {
       );
       if (
         tiers.size === 1 &&
-        /\bmonthly\b/i.test(previousReply) &&
-        /\b(?:yearly|annual)\b/i.test(previousReply) &&
-        /\b(?:choose|reply|which)\b/i.test(previousReply)
+        (Boolean(paymentQuoteReference(previousReply)) ||
+          (/\bmonthly\b/i.test(previousReply) &&
+            /\b(?:yearly|annual)\b/i.test(previousReply) &&
+            /\b(?:choose|reply|which)\b/i.test(previousReply)))
       ) {
         const tier = [...tiers][0] as PackageTier;
-        return `MEMBERSHIP_JOIN:${tier}:${choice === 'monthly' ? 'MONTHLY' : 'ANNUAL'}`;
+        return `MEMBERSHIP_JOIN:${tier}:${frequency}`;
       }
       return null;
     }
@@ -104,21 +114,21 @@ export class BotMembershipPaymentService {
       .replace(/[.!?]+$/, '');
     if (/^(?:how|where)\b.*\b(?:pay|renew)\b/.test(text)) return null;
     const tier = this.requestedTier(text);
-    const cadence = /\b(monthly|annual|yearly|per month|per year)\b/.exec(
-      text,
-    )?.[1];
-    if (tier && cadence) {
-      const frequency =
-        cadence === 'monthly' || cadence === 'per month' ? 'MONTHLY' : 'ANNUAL';
+    const monthly = /\b(?:monthly|per month|kwa mwezi)\b/.test(text);
+    const annual = /\b(?:annual(?:ly)?|yearly|per year|for (?:a|one|1) year|kwa mwaka)\b/.test(text);
+    if (monthly && annual) return null;
+    if (tier && (monthly || annual)) {
+      const frequency = annual ? 'ANNUAL' : 'MONTHLY';
       return `MEMBERSHIP_JOIN:${tier}:${frequency}`;
     }
 
     if (
+      (annual && /^(?:annual|yearly) (?:membership|subscription|cover)$/.test(text)) ||
       /\b(?:pay|renew|start|set up|activate|sign up for|lipia|lipa)\b.{0,35}\b(?:membership|subscription|plan|cover|uanachama)\b/.test(
         text,
       )
     )
-      return 'MEMBERSHIP_PAY';
+      return annual ? 'MEMBERSHIP_PAY:ANNUAL' : 'MEMBERSHIP_PAY';
 
     if (
       /\bmy (?:current )?(?:plan|membership|cover|subscription)\b|\b(?:mpango|uanachama) wangu\b/.test(
@@ -137,7 +147,7 @@ export class BotMembershipPaymentService {
   private requestedTier(message: string): PackageTier | undefined {
     const tier = /\b(?:meno)?(bronze|silver|gold)\b/i.exec(message)?.[1];
     const selecting =
-      /^(?:meno)?(?:bronze|silver|gold)(?: (?:monthly|annual|yearly))?$/i.test(
+      /^(?:(?:monthly|annual|yearly) )?(?:meno)?(?:bronze|silver|gold)(?: (?:monthly|annual(?:ly)?|yearly|per year|per month|for a year|kwa mwaka|kwa mwezi))?$/i.test(
         message.trim(),
       ) ||
       /\b(?:pay|buy|choose|join|take|want|like|get|select|start|set up|activate|subscribe|jiunge|lipa|lipia)\b/i.test(
@@ -352,17 +362,29 @@ export class BotMembershipPaymentService {
       PackageTier | undefined,
       PaymentFrequency | undefined,
     ];
+    const frequency =
+      requestedFrequency ??
+      (request === 'MEMBERSHIP_PAY:ANNUAL'
+        ? 'ANNUAL'
+        : subscription?.paymentFrequency);
+    const annualSwitch =
+      subscription?.isActive &&
+      subscription.paymentFrequency === 'MONTHLY' &&
+      frequency === 'ANNUAL';
     if (
       requestedTier &&
       subscription?.isActive &&
       (requestedTier !== subscription.tier ||
-        requestedFrequency !== subscription.paymentFrequency)
+        (frequency !== subscription.paymentFrequency && !annualSwitch))
     ) {
       return 'You already have active cover. To check your current plan, ask “my plan”. To check whether a payment is due, say “pay membership”.';
     }
-    const paymentRequest = subscription?.isActive ? 'MEMBERSHIP_PAY' : request;
+    const paymentRequest = annualSwitch
+      ? 'MEMBERSHIP_PAY:ANNUAL'
+      : subscription?.isActive
+        ? 'MEMBERSHIP_PAY'
+        : request;
     const tier = requestedTier ?? subscription?.tier;
-    const frequency = requestedFrequency ?? subscription?.paymentFrequency;
     if ((!subscription?.isActive && !requestedTier) || !tier || !frequency) {
       return `You don’t have an active membership. You can choose a tier and make your first payment right here.\n\n${this.describePlans()}`;
     }
@@ -371,6 +393,7 @@ export class BotMembershipPaymentService {
       await this.subscriptions.checkPaymentFrequencyRestriction(
         memberId,
         frequency,
+        annualSwitch ? { annualPaymentsOnly: true } : undefined,
       );
     } catch (error) {
       if (error instanceof BadRequestException) {
@@ -411,10 +434,19 @@ export class BotMembershipPaymentService {
         expiresAt,
       },
     });
-    if (quote.status === 'PAYMENT_QUOTED' && quote.expiresAt <= now) {
+    const previousQuote = quote.scope.split('|');
+    const switchingToAnnual =
+      frequency === 'ANNUAL' &&
+      previousQuote[1] === tier &&
+      previousQuote[2] === 'MONTHLY' &&
+      previousQuote[4] === (subscription?.id ?? 'new');
+    if (
+      quote.status === 'PAYMENT_QUOTED' &&
+      (quote.expiresAt <= now || switchingToAnnual)
+    ) {
       const refreshedScope = [
         scope,
-        payer,
+        switchingToAnnual ? previousQuote[5] || payer : payer,
         randomBytes(3).toString('hex').toUpperCase(),
       ].join('|');
       const refreshed = await this.prisma.botDataAccessSession.updateMany({
@@ -422,7 +454,8 @@ export class BotMembershipPaymentService {
           id,
           memberId,
           status: 'PAYMENT_QUOTED',
-          expiresAt: { lte: now },
+          scope: quote.scope,
+          expiresAt: quote.expiresAt,
         },
         data: { scope: refreshedScope, expiresAt },
       });
@@ -536,6 +569,7 @@ export class BotMembershipPaymentService {
     }
     const amount = Number(amountText);
     const join = request.startsWith('MEMBERSHIP_JOIN:');
+    const annualSwitch = request === 'MEMBERSHIP_PAY:ANNUAL';
     const subscription = await this.prisma.subscription.findUnique({
       where: { memberId },
     });
@@ -547,7 +581,11 @@ export class BotMembershipPaymentService {
       (join
         ? subscription?.isActive || (retry && (subscription?.tier !== tier || subscription.paymentFrequency !== frequency))
         : subscription?.tier !== tier ||
-          subscription.paymentFrequency !== frequency)
+          (annualSwitch
+            ? frequency !== 'ANNUAL' ||
+              !subscription.isActive ||
+              subscription.paymentFrequency !== 'MONTHLY'
+            : subscription.paymentFrequency !== frequency))
     ) {
       return 'Your plan or price changed. Please request a fresh payment quote before continuing.';
     }
@@ -592,7 +630,7 @@ export class BotMembershipPaymentService {
         false,
         undefined,
         frequency,
-        { tier, amount },
+        { tier, amount, ...(annualSwitch ? { allowMonthlyToAnnual: true } : {}) },
         'WHATSAPP',
         { id: quote.id, attempt: nextAttempt },
       );
