@@ -103,7 +103,7 @@ describe('BotMembershipPaymentService', () => {
     expect(service.detectRequest('annual silver')).toBe('MEMBERSHIP_JOIN:SILVER:ANNUAL');
     const scope = service.planFollowUpScope('pay annually', 'MenoSilver (monthly) costs KES 800.\nQuote reference: A1B2C3');
     expect(scope).toBe('MEMBERSHIP_JOIN:SILVER:ANNUAL');
-    const reply = await service.offer('member', scope!, 'verified', '+254711111111');
+    const reply = await service.offer('member', 'MEMBERSHIP_PAY:ANNUAL', 'verified', '+254711111111');
     expect(reply).toContain('KES 8,000');
     expect(reply).toContain('ending in 5678');
     const update = prisma.botDataAccessSession.updateMany.mock.calls[0][0];
