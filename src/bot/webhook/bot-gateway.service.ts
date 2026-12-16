@@ -697,7 +697,10 @@ export class BotGatewayService {
       return;
     }
 
-    if (this.membershipPayments.isPlanFollowUp(trimmed)) {
+    if (
+      this.membershipPayments.isPlanFollowUp(trimmed) &&
+      !this.membershipPayments.billingPeriodChoice(trimmed)
+    ) {
       const quote = await this.membershipPayments.paymentPromptReply(member.id);
       if (quote) {
         await this.sendTextSafely(replyTo, quote, chatContext);
@@ -714,7 +717,11 @@ export class BotGatewayService {
       return;
     }
 
-    if (/\b(?:stk|m-?pesa|payment)\b.*\bprompt\b|\b(?:send|trigger|receive|got|get)\b.*\bprompt\b/i.test(trimmed)) {
+    const explicitMembershipScope = this.membershipPayments.detectRequest(trimmed);
+    if (
+      !explicitMembershipScope?.endsWith(':ANNUAL') &&
+      /\b(?:stk|m-?pesa|payment)\b.*\bprompt\b|\b(?:send|trigger|receive|got|get)\b.*\bprompt\b/i.test(trimmed)
+    ) {
       const quote = await this.membershipPayments.paymentPromptReply(member.id);
       const previous = quote ? null : await this.membershipPayments.recentPaymentRequest(member.id);
       if (quote) {
@@ -732,7 +739,7 @@ export class BotGatewayService {
       if (/\b(?:stk|m-?pesa)\b/i.test(trimmed)) {
         await this.sendTextSafely(
           replyTo,
-          'I can send an M-Pesa prompt once you verify and confirm the amount. Tell me your plan and billing period, for example “Bronze monthly”, or say “pay membership” for your existing plan.',
+          'I can send an M-Pesa prompt once you verify and confirm the amount. Tell me your plan and billing period, for example “Bronze monthly” or “Bronze yearly”, or say “pay membership” for your existing plan.',
         );
         return;
       }
@@ -778,7 +785,7 @@ export class BotGatewayService {
       return;
     }
 
-    const membershipScope = this.membershipPayments.detectRequest(trimmed) ??
+    const membershipScope = explicitMembershipScope ??
       (this.membershipPayments.isPlanFollowUp(trimmed)
         ? this.membershipPayments.planFollowUpScope(
             trimmed,
