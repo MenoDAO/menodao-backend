@@ -34,6 +34,11 @@ import { FieldDataController } from './field-data.controller';
 import { VoucherModule } from '../voucher/voucher.module';
 import { VoucherController } from './voucher.controller';
 
+import { AdminMailController } from './mail/admin-mail.controller';
+import { AdminMailService } from './mail/admin-mail.service';
+import { AdminMailWorker } from './mail/admin-mail.worker';
+import { MailStorage } from './mail/mail-storage';
+
 @Global()
 @Module({
   imports: [
@@ -53,6 +58,7 @@ import { VoucherController } from './voucher.controller';
   controllers: [
     AdminController,
     AdminUsersController,
+    AdminMailController,
     StatsController,
     UsersController,
     PaymentsController,
@@ -68,6 +74,9 @@ import { VoucherController } from './voucher.controller';
   ],
   providers: [
     AdminService,
+    AdminMailService,
+    AdminMailWorker,
+    MailStorage,
     AuditLogService,
     StatsService,
     AdminAuthGuard,
