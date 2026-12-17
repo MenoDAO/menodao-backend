@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import MailComposer = require('nodemailer/lib/mail-composer');
 import { PrismaService } from '../../prisma/prisma.service';
 import { MailStorage } from './mail-storage';
-import { address, attachmentType, cleanFilename, MAX_ATTACHMENT_BYTES, MAX_MIME_BYTES, scanFile } from './mail-security';
+import { address, attachmentType, cleanFilename, MAX_ATTACHMENT_BYTES, MAX_MIME_BYTES } from './mail-security';
 
 export type MailAdmin = { id: string; role: string; isActive: boolean };
 export type MailUpload = { originalname: string; mimetype: string; buffer: Buffer };
@@ -196,10 +196,11 @@ export class AdminMailService {
       if (!mediaType || (file.mimetype !== mediaType && file.mimetype !== 'application/octet-stream')) {
         throw new BadRequestException('Attachment type could not be verified');
       }
-      if (!(await scanFile(this.config.get('ADMIN_MAIL_CLAMD_SOCKET'), file.buffer))) {
-        throw new BadRequestException('Attachment did not pass the malware scan');
-      }
       attachments.push({ filename: name, contentType: mediaType, content: file.buffer });
+    }
+    const scanResults = await Promise.all(attachments.map(({ content }) => this.storage.scanAttachment(content)));
+    if (scanResults.includes(false)) {
+      throw new BadRequestException('Attachment did not pass the malware scan');
     }
     const raw = await new MailComposer({
       from: alias.address, to: recipients, subject, text: input.text, messageId: rfcMessageId,
