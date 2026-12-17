@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { AddressObject, simpleParser } from 'mailparser';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MailStorage } from './mail-storage';
-import { address, attachmentType, cleanFilename, scanFile } from './mail-security';
+import { address, attachmentType, cleanFilename } from './mail-security';
 
 const DAY_MS = 86_400_000;
 
@@ -133,14 +133,13 @@ export class AdminMailWorker {
       return match ? [match[1]] : [];
     });
     const text = event.virus === 'FAIL' ? '' : (parsed.text ?? '').slice(0, 1_000_000);
-    const attachments: Array<{ name: string; type: string; content: Buffer; clean: boolean }> = [];
-    for (const part of parsed.attachments) {
+    const attachments = await Promise.all(parsed.attachments.map(async (part, index) => {
       const name = cleanFilename(part.filename);
       const type = attachmentType(name, part.content);
-      const passed = type && type === part.contentType && event.virus !== 'FAIL' &&
-        await scanFile(this.config.get('ADMIN_MAIL_CLAMD_SOCKET'), part.content);
-      attachments.push({ name, type: type ?? 'application/octet-stream', content: part.content, clean: Boolean(passed) });
-    }
+      const clean = Boolean(index < 32 && type && type === part.contentType && event.virus !== 'FAIL' &&
+        await this.storage.scanAttachment(part.content));
+      return { name, type: type ?? 'application/octet-stream', content: part.content, clean };
+    }));
 
     let delivered = 0;
     for (const [mailboxId, group] of groups) {

@@ -1,7 +1,9 @@
 import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { MAX_MIME_BYTES } from './mail-security';
+import { DeleteObjectCommand, GetObjectCommand, GetObjectTaggingCommand, PutObjectCommand, S3Client, S3ServiceException } from '@aws-sdk/client-s3';
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MAX_MIME_BYTES, scanFile } from './mail-security';
 
 @Injectable()
 export class MailStorage {
@@ -41,6 +43,43 @@ export class MailStorage {
     await this.s3.send(new PutObjectCommand({
       Bucket: this.bucket, Key: key, Body: body, ServerSideEncryption: 'AES256',
     }));
+  }
+
+  async scanAttachment(body: Buffer): Promise<boolean> {
+    if (this.config.get('ADMIN_MAIL_ATTACHMENT_SCANNER') !== 'guardduty') {
+      return scanFile(this.config.get('ADMIN_MAIL_CLAMD_SOCKET'), body);
+    }
+
+    // The conditional write preserves the verdict for exactly these bytes
+    // across HTTP and queue retries. The scanning role alone writes tags.
+    const digest = createHash('sha256').update(body).digest();
+    const bucket = this.config.get<string>('ADMIN_MAIL_SCAN_BUCKET');
+    if (!bucket) throw new ServiceUnavailableException('Attachment scanner unavailable');
+    const date = new Date().toISOString().slice(0, 10);
+    const object = { Bucket: bucket, Key: `scan/${date}/${digest.toString('hex')}` };
+    const deadline = AbortSignal.timeout(20_000);
+    try {
+      try {
+        await this.s3.send(new PutObjectCommand({
+          ...object, Body: body, ChecksumSHA256: digest.toString('base64'),
+          IfNoneMatch: '*', ServerSideEncryption: 'AES256',
+        }), { abortSignal: deadline });
+      } catch (error) {
+        if (!(error instanceof S3ServiceException) || error.$metadata.httpStatusCode !== 412) throw error;
+      }
+
+      while (!deadline.aborted) {
+        const result = await this.s3.send(new GetObjectTaggingCommand(object), { abortSignal: deadline });
+        const verdict = result.TagSet?.find(({ Key }) => Key === 'GuardDutyMalwareScanStatus')?.Value;
+        if (verdict === 'NO_THREATS_FOUND') return true;
+        if (verdict === 'THREATS_FOUND' || verdict === 'UNSUPPORTED') return false;
+        if (verdict) break;
+        await delay(1_000, undefined, { signal: deadline });
+      }
+    } catch {
+      throw new ServiceUnavailableException('Attachment scan could not be verified. Try again shortly.');
+    }
+    throw new ServiceUnavailableException('Attachment scan could not be verified. Try again shortly.');
   }
 
   async delete(key: string) {
