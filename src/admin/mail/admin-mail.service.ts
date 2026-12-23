@@ -154,7 +154,9 @@ export class AdminMailService {
     return { ...row, data: await this.storage.get(row.key) };
   }
 
-  async send(admin: MailAdmin, mailboxId: string, input: SendMailInput, uploads: MailUpload[], ip: string) {
+  async send(admin: MailAdmin, mailboxId: string, input: SendMailInput, uploads: MailUpload[], ip: string,
+    onQueue?: (tx: Prisma.TransactionClient, messageId: string, sender: string) => Promise<void>,
+  ) {
     await this.mailbox(admin, mailboxId, true);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.operationId ?? '')) {
       throw new BadRequestException('Invalid operation ID');
@@ -226,6 +228,8 @@ export class AdminMailService {
           where: { id: alias.id, mailboxId, active: true, mailbox: this.mailboxScope(admin, true) }, select: { id: true },
         });
         if (!grant) throw new NotFoundException();
+        // Grant state and the existing outbox commit together or both roll back.
+        if (onQueue) await onQueue(tx, id, alias.address);
         await tx.mailMessage.create({ data: {
           id, mailboxId, rfcMessageId, threadId: reply?.threadId ?? id,
           direction: 'OUTBOUND', folder: 'SENT', receivedAt: now,

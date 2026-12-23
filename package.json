@@ -47,6 +47,8 @@
     "@ucanto/core": "^10.4.6",
     "@ucanto/principal": "^9.0.3",
     "adm-zip": "^0.6.1",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "assemblyai": "^4.41.1",
     "axios": "^1.13.2",
     "bcrypt": "^6.0.0",
@@ -69,7 +71,8 @@
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "turndown": "^7.2.5",
-    "uuid": "^13.0.0"
+    "uuid": "^13.0.0",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.2.0",

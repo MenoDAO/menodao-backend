@@ -1,0 +1,502 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Stage C2A research package v1.0.0",
+  "description": "Structural contract only. Apps Script enforces additional temporal, semantic, identity, evidence-link, capacity, approval and state checks. A valid schema is not an authorization or verification of source truth.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "package_id",
+    "generated_at",
+    "researcher_identity",
+    "execution_mode",
+    "opportunities"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "StageC2-ResearchPackage-v1.0.0"
+    },
+    "package_id": {
+      "type": "string",
+      "pattern": "^C2A-[A-Z0-9-]{3,80}$"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "researcher_identity": {
+      "type": "string",
+      "minLength": 1
+    },
+    "execution_mode": {
+      "const": "SUPERVISED_RESEARCH"
+    },
+    "opportunities": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "record",
+          "official_call_id",
+          "evidence",
+          "criterion_evidence",
+          "conflicts"
+        ],
+        "properties": {
+          "record": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "opportunity_id",
+              "title",
+              "funder",
+              "call_cycle",
+              "type",
+              "recommended_applicant",
+              "initiative",
+              "official_url",
+              "rules_url",
+              "application_url",
+              "call_status",
+              "deadline_type",
+              "deadline_utc",
+              "verified_at",
+              "official_source_inspected",
+              "open_status_evidence",
+              "deadline_evidence",
+              "award_min",
+              "award_max",
+              "currency",
+              "estimated_effort_hours",
+              "is_synthetic",
+              "stage",
+              "notes",
+              "next_action",
+              "eligibility_criteria",
+              "fit_assessment"
+            ],
+            "properties": {
+              "opportunity_id": {
+                "type": "string",
+                "pattern": "^DPF-OPP-LIVE-[A-Z0-9-]{3,90}$"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1
+              },
+              "funder": {
+                "type": "string",
+                "minLength": 1
+              },
+              "call_cycle": {
+                "type": "string",
+                "minLength": 1
+              },
+              "type": {
+                "enum": [
+                  "GRANT",
+                  "COMPETITION",
+                  "FELLOWSHIP",
+                  "CHALLENGE",
+                  "ACCELERATOR",
+                  "HACKATHON",
+                  "PRIZE",
+                  "RESEARCH",
+                  "OTHER"
+                ]
+              },
+              "recommended_applicant": {
+                "enum": [
+                  "FOUNDATION",
+                  "FOUNDER_INDIVIDUAL",
+                  "FOUNDATION_WITH_CLINICAL_PARTNER"
+                ]
+              },
+              "initiative": {
+                "enum": [
+                  "FOUNDATION",
+                  "MENODAO",
+                  "MENOAI",
+                  "FOUNDER",
+                  "CROSS_INITIATIVE"
+                ]
+              },
+              "official_url": {
+                "type": "string",
+                "pattern": "^https://"
+              },
+              "rules_url": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^https://"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "application_url": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^https://"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "call_status": {
+                "enum": [
+                  "OPEN",
+                  "CLOSED",
+                  "EXPIRED",
+                  "UPCOMING",
+                  "UNKNOWN",
+                  "CANCELLED"
+                ]
+              },
+              "deadline_type": {
+                "enum": [
+                  "FIXED",
+                  "ROLLING",
+                  "EXPLICIT_DOCUMENTED",
+                  "UNKNOWN"
+                ]
+              },
+              "deadline_utc": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  {
+                    "const": ""
+                  }
+                ]
+              },
+              "verified_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "official_source_inspected": {
+                "type": "boolean"
+              },
+              "open_status_evidence": {
+                "type": "string"
+              },
+              "deadline_evidence": {
+                "type": "string"
+              },
+              "award_min": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "award_max": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "currency": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "estimated_effort_hours": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "is_synthetic": {
+                "const": false
+              },
+              "stage": {
+                "const": "DISCOVERED"
+              },
+              "notes": {
+                "type": "string"
+              },
+              "next_action": {
+                "type": "string",
+                "minLength": 1
+              },
+              "eligibility_criteria": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "rule_id",
+                    "criterion",
+                    "mandatory",
+                    "result",
+                    "source_url",
+                    "source_excerpt",
+                    "applicant_evidence"
+                  ],
+                  "properties": {
+                    "rule_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "criterion": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "mandatory": {
+                      "enum": [
+                        "YES",
+                        "NO"
+                      ]
+                    },
+                    "result": {
+                      "enum": [
+                        "PASS",
+                        "FAIL",
+                        "UNKNOWN"
+                      ]
+                    },
+                    "source_url": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^https://"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "source_excerpt": {
+                      "type": "string"
+                    },
+                    "applicant_evidence": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "fit_assessment": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "mission_alignment",
+                      "funder_priority",
+                      "evidence_strength",
+                      "differentiation",
+                      "feasibility",
+                      "funding_utility",
+                      "team_fit",
+                      "effort_value",
+                      "rationale",
+                      "dimension_rationales"
+                    ],
+                    "properties": {
+                      "mission_alignment": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 20
+                      },
+                      "funder_priority": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 15
+                      },
+                      "evidence_strength": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 15
+                      },
+                      "differentiation": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 15
+                      },
+                      "feasibility": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10
+                      },
+                      "funding_utility": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10
+                      },
+                      "team_fit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10
+                      },
+                      "effort_value": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 5
+                      },
+                      "rationale": {
+                        "type": "string"
+                      },
+                      "dimension_rationales": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "mission_alignment",
+                          "funder_priority",
+                          "evidence_strength",
+                          "differentiation",
+                          "feasibility",
+                          "funding_utility",
+                          "team_fit",
+                          "effort_value"
+                        ],
+                        "properties": {
+                          "mission_alignment": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "funder_priority": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "evidence_strength": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "differentiation": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "feasibility": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "funding_utility": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "team_fit": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "effort_value": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "official_call_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "maxItems": 30,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "evidence_id",
+                "kind",
+                "url",
+                "captured_at",
+                "excerpt",
+                "sha256"
+              ],
+              "properties": {
+                "evidence_id": {
+                  "type": "string",
+                  "pattern": "^[A-Z0-9_-]{1,80}$"
+                },
+                "kind": {
+                  "enum": [
+                    "OFFICIAL_CALL",
+                    "OFFICIAL_RULES",
+                    "OFFICIAL_PORTAL",
+                    "INSTITUTIONAL",
+                    "FOUNDER_ATTESTED"
+                  ]
+                },
+                "url": {
+                  "type": "string",
+                  "pattern": "^https://"
+                },
+                "captured_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "excerpt": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "sha256": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "criterion_evidence": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "conflicts": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  }
+}

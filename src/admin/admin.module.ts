@@ -1,3 +1,6 @@
+import { GrantController } from './grants/grant.controller';
+import { GrantService } from './grants/grant.service';
+import { BotAiModule } from '../bot/ai/ai.module';
 import { Module, Global, forwardRef } from '@nestjs/common';
 import { PrismaModule } from '../prisma/prisma.module';
 import { AdminController } from './admin.controller';
@@ -43,6 +46,7 @@ import { MailStorage } from './mail/mail-storage';
 @Module({
   imports: [
     PrismaModule,
+    BotAiModule,
     AnalyticsModule,
     forwardRef(() => SubscriptionsModule),
     forwardRef(() => ReferralModule),
@@ -59,6 +63,7 @@ import { MailStorage } from './mail/mail-storage';
     AdminController,
     AdminUsersController,
     AdminMailController,
+    GrantController,
     StatsController,
     UsersController,
     PaymentsController,
@@ -75,6 +80,7 @@ import { MailStorage } from './mail/mail-storage';
   providers: [
     AdminService,
     AdminMailService,
+    GrantService,
     AdminMailWorker,
     MailStorage,
     AuditLogService,

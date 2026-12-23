@@ -68,6 +68,8 @@ async function bootstrap() {
 
   // OpenWA signs the exact request bytes; see openwa-body-parser.ts.
   useOpenWaWebhookBodyParser(app);
+  const parseGrant = express.json({limit:'512kb'});
+  app.use('/admin/grants', (req: express.Request,res:express.Response,next:express.NextFunction)=>parseGrant(req,res,next));
 
   await app.listen(port);
   console.log(`🚀 MenoDAO API running on http://localhost:${port}`);
