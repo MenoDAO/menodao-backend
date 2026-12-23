@@ -1,3 +1,5 @@
+import {GrantBackup} from './grants/backup';
+import {GrantWatch} from './grants/watch';
 import { GrantController } from './grants/grant.controller';
 import { GrantService } from './grants/grant.service';
 import { BotAiModule } from '../bot/ai/ai.module';
@@ -81,6 +83,8 @@ import { MailStorage } from './mail/mail-storage';
     AdminService,
     AdminMailService,
     GrantService,
+    GrantWatch,
+    GrantBackup,
     AdminMailWorker,
     MailStorage,
     AuditLogService,

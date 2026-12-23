@@ -2011,3 +2011,11 @@ model GrantMember {
   mandate String @unique @default(uuid())
   changedAt DateTime @updatedAt
 }
+
+model GrantScan {
+  day String @id
+  createdAt DateTime @default(now())
+  leads Json
+  alerted String[] @default([])
+  delivery String @default("NONE")
+}

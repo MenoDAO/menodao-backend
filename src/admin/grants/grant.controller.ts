@@ -1,3 +1,4 @@
+import { GrantBackup } from './backup';
 import {
   BadRequestException,
   Body,
@@ -17,11 +18,17 @@ import { GrantService } from './grant.service';
 @Controller('admin/grants')
 @UseGuards(AdminAuthGuard)
 export class GrantController {
-  constructor(private readonly grants: GrantService) {}
+  constructor(
+    private readonly grants: GrantService,
+    private backup: GrantBackup,
+  ) {}
   @Get('access')
   @Header('Cache-Control', 'private, no-store')
-  access(@Req() req: Request & { admin: MailAdmin }) {
-    return this.grants.access(req.admin);
+  async access(@Req() req: Request & { admin: MailAdmin }) {
+    return {
+      ...(await this.grants.access(req.admin)),
+      backup: this.backup.status(),
+    };
   }
   @Post()
   @Header('Cache-Control', 'private, no-store')
@@ -30,7 +37,14 @@ export class GrantController {
     @Body() input: unknown,
   ) {
     try {
-      return await this.grants.execute(req.admin, input, req.ip || '');
+      const result = await this.grants.execute(req.admin, input, req.ip || '');
+      if (
+        ['act', 'save', 'import', 'create'].includes(
+          (input as { op: string }).op,
+        )
+      )
+        this.backup.changed();
+      return result;
     } catch (e) {
       if (e instanceof ZodError)
         throw new BadRequestException(

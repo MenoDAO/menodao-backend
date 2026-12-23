@@ -1,3 +1,5 @@
+import { headers, portable } from './backup';
+import { detail, search } from './discovery';
 import {
   BadRequestException,
   ConflictException,
@@ -141,49 +143,6 @@ export class GrantService {
       role: team.find((m) => m.adminId === u.id)?.role || 'NONE',
     }));
   }
-  private async find(keyword: string) {
-    try {
-      const response = await fetch('https://api.grants.gov/v1/api/search2', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rows: 25,
-          keyword,
-          oppStatuses: 'posted|forecasted',
-        }),
-        signal: AbortSignal.timeout(12000),
-        redirect: 'error',
-      });
-      if (!response.ok) throw Error();
-      const { data } = z
-        .object({
-          data: z.object({
-            oppHits: z.array(
-              z.object({
-                id: z.coerce.string().regex(/^\d+$/),
-                title: z.string(),
-                agencyName: z.string().nullish(),
-                agency: z.string().nullish(),
-                closeDate: z.string().nullish(),
-                oppStatus: z.string(),
-              }),
-            ),
-          }),
-        })
-        .parse(await response.json());
-      return data.oppHits.map((h) => ({
-        title: h.title,
-        funder: h.agencyName || h.agency || '',
-        source: 'https://www.grants.gov/search-results-detail/' + h.id,
-        status: h.oppStatus,
-        closes: h.closeDate,
-      }));
-    } catch {
-      throw new ServiceUnavailableException(
-        'Grants.gov is unavailable. Retry or add the official call manually.',
-      );
-    }
-  }
   private async compose(d: Dossier) {
     if (
       !d.questions.length ||
@@ -300,8 +259,15 @@ export class GrantService {
         };
       });
     }
+    if (op === 'export') return [headers, ...(await portable(this.db))];
+    if (op === 'detail') return detail(req.id);
+    if (op === 'fresh')
+      return this.db.grantScan.findFirst({
+        orderBy: { day: 'desc' },
+        select: { day: true, leads: true },
+      });
     if (op === 'search')
-      return this.find(z.string().trim().min(2).max(120).parse(req.keyword));
+      return search(z.string().trim().min(2).max(120).parse(req.keyword));
     if (op === 'evidence') {
       const recent = await this.db.grantApplication.findMany({
         where: {
