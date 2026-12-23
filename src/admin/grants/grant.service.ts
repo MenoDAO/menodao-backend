@@ -260,7 +260,7 @@ export class GrantService {
       });
     }
     if (op === 'export') return [headers, ...(await portable(this.db))];
-    if (op === 'detail') return detail(req.id);
+    if (op === 'detail') return detail(req.id, true);
     if (op === 'fresh')
       return this.db.grantScan.findFirst({
         orderBy: { day: 'desc' },

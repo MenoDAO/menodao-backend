@@ -46,7 +46,7 @@ Run npm test -- --runInBand src/admin/grants/policy.spec.ts src/admin/mail/admin
 
 ## Production discovery and backup update
 
-This release supersedes the earlier manual-only discovery notes. The authenticated Discover page loads Grants.gov notices and fetches terms by numeric opportunity ID. Images illustrate Foundation work. They are not supplied by grant makers. Dates need confirmation on the funder's notice. Opening a result or receiving an alert never creates a pursuit or approves an application.
+This release supersedes the earlier manual-only discovery notes. The authenticated Discover page loads Grants.gov notices and fetches terms by numeric opportunity ID. Listings display eligible publisher thumbnails only. Missing images leave no placeholder. Dates need confirmation on the funder's notice. Opening a result or receiving an alert never creates a pursuit or approves an application.
 
 The production worker scans at 08:15 Nairobi time with an 11:15 fallback if no scan was recorded. Six specific searches each check the first 25 posted opportunities, inspecting details for up to ten within the candidate window. The rules in discovery.ts require mission fit, community relevance, positive international eligibility, no detected foreign restrictions and 7–90 days remaining. These are screening signals only. GrantScan records the date, shortlist, notified IDs and delivery state. At most one digest per day lists up to three untracked calls. Three quiet days trigger a reminder. Inspect PENDING and UNCERTAIN manually before any resend. ACCEPTED means provider acceptance only. Set GRANT_WATCH_DISABLED=true to stop mail and scanning. The sender is the existing notification identity, separate from the grants inbox.
 

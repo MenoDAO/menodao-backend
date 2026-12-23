@@ -1,3 +1,4 @@
+import { noticeImage, postingImage } from './notice-media';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { z } from 'zod';
 import { convert } from 'html-to-text';
@@ -14,16 +15,18 @@ async function request(route: string, body: object) {
   return (await res.json()).data;
 }
 const idSchema = z.coerce.string().regex(/^\d{1,12}$/);
-const hit = z.object({
-  id: idSchema,
-  title: z.string(),
-  agencyName: z.string().nullish(),
-  agency: z.string().nullish(),
-  closeDate: z.string().nullish(),
-  openDate: z.string().nullish(),
-  oppStatus: z.string(),
-  number: z.string().nullish(),
-});
+const hit = z
+  .object({
+    id: idSchema,
+    title: z.string(),
+    agencyName: z.string().nullish(),
+    agency: z.string().nullish(),
+    closeDate: z.string().nullish(),
+    openDate: z.string().nullish(),
+    oppStatus: z.string(),
+    number: z.string().nullish(),
+  })
+  .passthrough();
 const source = (id: string) =>
   'https://www.grants.gov/search-results-detail/' + id;
 export async function search(keyword: string, posted = false) {
@@ -40,6 +43,7 @@ export async function search(keyword: string, posted = false) {
       .map((h) => ({
         id: h.id,
         title: h.title,
+        image: noticeImage(h, h.id),
         funder: h.agencyName || h.agency || '',
         source: source(h.id),
         status: h.oppStatus,
@@ -152,14 +156,18 @@ export function assess(d: Detail, now = Date.now()) {
     access;
   return { priority, geography, reasons };
 }
-export async function detail(raw: unknown) {
+export async function detail(raw: unknown, media = false) {
   const id = idSchema.parse(raw);
   try {
-    const d = parseDetail(
-      await request('fetchOpportunity', { opportunityId: Number(id) }),
-      id,
-    );
-    return { ...d, ...assess(d) };
+    const record = await request('fetchOpportunity', {
+      opportunityId: Number(id),
+    });
+    const d = parseDetail(record, id);
+    return {
+      ...d,
+      ...assess(d),
+      image: media ? await postingImage(record, id) : noticeImage(record, id),
+    };
   } catch {
     throw new ServiceUnavailableException(
       'Detailed terms unavailable. Retry or check the official notice.',
