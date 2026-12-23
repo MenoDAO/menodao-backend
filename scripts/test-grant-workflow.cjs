@@ -15,6 +15,48 @@ assert.match(
 );
 const db = new PrismaClient({ datasourceUrl: connection.href });
 async function test() {
+  // Exercise the one-time mailbox migration in a rolled back fixture.
+  const rollback = new Error('rollback fixture');
+  await assert.rejects(
+    db.$transaction(async (tx) => {
+      const shared = await tx.adminUser.create({
+        data: {
+          username: 'admin',
+          role: 'SUPER_ADMIN',
+          passwordHash: 'disabled-test',
+        },
+      });
+      await tx.$executeRawUnsafe(
+        require('fs').readFileSync(
+          'prisma/migrations/20261223100000_grants_inbox/migration.sql',
+          'utf8',
+        ),
+      );
+      const svc = new GrantService(tx, { get: () => undefined }, {}, {});
+      const rights = await svc.access(shared);
+      assert.ok(rights.allowed && !rights.founder && !rights.reviewer);
+      await assert.rejects(
+        svc.execute(shared, { op: 'act', action: 'SEND' }, '127.0.0.1'),
+        /Forbidden/,
+      );
+      const box = await tx.mailboxAlias.findUniqueOrThrow({
+        where: { canonical: 'grants@drpapifoundation.org' },
+      });
+      const membership = await tx.mailboxMembership.findFirstOrThrow({
+        where: { mailboxId: box.mailboxId, adminId: shared.id },
+      });
+      assert.ok(membership.canRead && !membership.canSend);
+      await assert.rejects(
+        tx.mailboxMembership.updateMany({
+          where: { mailboxId: box.mailboxId },
+          data: { canSend: true },
+        }),
+        /grants_shared_read_only/,
+      );
+      throw rollback;
+    }),
+    (e) => e === rollback,
+  );
   const [founder, reviewer, editor, outsider] = await Promise.all(
     Array.from({ length: 4 }, () =>
       db.adminUser.create({

@@ -58,8 +58,12 @@ export class GrantService {
   ) {}
   private async authority(id: string, db: Prisma.TransactionClient = this.db) {
     const founderId = this.config.get<string>('GRANT_FOUNDER_ADMIN_ID');
+    if (!founderId) {
+      return db.grantMember.findFirst({
+        where: { adminId: id, grantedBy: 'bootstrap', role: 'DRAFTER' },
+      });
+    }
     if (
-      !founderId ||
       !(await db.adminUser.count({ where: { id: founderId, isActive: true } }))
     )
       return null;
@@ -240,6 +244,7 @@ export class GrantService {
     if (!access.allowed) throw new ForbiddenException();
     const req = z.record(z.unknown()).parse(input);
     const op = req.op;
+    if (!access.configured && op === 'act') throw new ForbiddenException();
     if (op === 'team' || op === 'assign') {
       if (!access.founder) throw new ForbiddenException();
       return this.team(actor, req, ip);
@@ -494,7 +499,8 @@ export class GrantService {
       ];
       await tx.$queryRaw`SELECT "adminId" FROM "GrantMember" WHERE "adminId" IN (${Prisma.join(principals)}) ORDER BY "adminId" FOR SHARE`;
       const acting = await this.authority(actor.id, tx);
-      if (!acting) throw new ForbiddenException();
+      if (!acting || (acting.role === 'DRAFTER' && !save))
+        throw new ForbiddenException();
       if (['APPROVE', 'RETURN'].includes(action) && acting.role === 'EDITOR')
         throw new ForbiddenException();
       if (
